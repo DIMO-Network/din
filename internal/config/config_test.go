@@ -7,10 +7,9 @@ import (
 	"time"
 )
 
-// loadWithRequiredEnv runs Load with the minimum required environment plus any
-// extra overrides — the wiring-level counterpart to the pure-function tests
-// below, so a new setting's default and env override are both pinned.
-func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
+// loadWithRequiredEnvErr runs Load with the minimum required environment plus
+// any extra overrides, returning Load's error for validation tests.
+func loadWithRequiredEnvErr(t *testing.T, extra map[string]string) (Settings, error) {
 	t.Helper()
 	dir := t.TempDir()
 	base := map[string]string{
@@ -26,7 +25,15 @@ func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
 	for k, v := range extra {
 		t.Setenv(k, v)
 	}
-	s, err := Load()
+	return Load()
+}
+
+// loadWithRequiredEnv is loadWithRequiredEnvErr for the happy path — the
+// wiring-level counterpart to the pure-function tests below, so a new
+// setting's default and env override are both pinned.
+func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
+	t.Helper()
+	s, err := loadWithRequiredEnvErr(t, extra)
 	if err != nil {
 		t.Fatalf("Load() failed: %v", err)
 	}
@@ -42,6 +49,31 @@ func TestLoad_NATSDuplicateWindow(t *testing.T) {
 	}
 	if got := loadWithRequiredEnv(t, map[string]string{"NATS_DUPLICATE_WINDOW": "10m"}).NATSDuplicateWindow; got != 10*time.Minute {
 		t.Fatalf("NATSDuplicateWindow override = %v, want 10m", got)
+	}
+}
+
+// NATS_DUPLICATE_WINDOW must fit the stream it configures: nats-server
+// hard-rejects a stream whose Duplicates exceeds MaxAge (48h for INGEST_RAW)
+// at provisioning — a boot-time CrashLoop instead of a config error — and a
+// zero or negative window would ask for no dedup at all. Reject both at load.
+func TestLoad_NATSDuplicateWindowValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		val     string
+		wantErr bool
+	}{
+		{"upper bound (the raw MaxAge) is valid", "48h", false},
+		{"above the raw MaxAge", "48h1s", true},
+		{"zero", "0s", true},
+		{"negative", "-1m", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadWithRequiredEnvErr(t, map[string]string{"NATS_DUPLICATE_WINDOW": tc.val})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Load() with NATS_DUPLICATE_WINDOW=%s err = %v, wantErr %v", tc.val, err, tc.wantErr)
+			}
+		})
 	}
 }
 

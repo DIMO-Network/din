@@ -315,6 +315,15 @@ func Load() (Settings, error) {
 	if s.NATSDuplicateWindow, err = envDuration("NATS_DUPLICATE_WINDOW", 2*time.Minute); err != nil {
 		return s, err
 	}
+	// The window must fit inside the stream it configures: nats-server
+	// hard-rejects a stream whose Duplicates exceeds its MaxAge — 48h for
+	// INGEST_RAW (stream.DefaultConfig) — at provisioning, which would
+	// CrashLoop the pod instead of failing here with a nameable cause. Zero
+	// or negative would ask for no dedup at all, silently defeating the
+	// Nats-Msg-Id retry collapse the window exists for.
+	if s.NATSDuplicateWindow <= 0 || s.NATSDuplicateWindow > 48*time.Hour {
+		return s, fmt.Errorf("NATS_DUPLICATE_WINDOW must be >0 and at most 48h (the INGEST_RAW MaxAge — nats-server rejects a dedup window longer than the stream's retention), got %s", s.NATSDuplicateWindow)
+	}
 
 	signalsMax, err := envUint("SIGNALS_MAX_BYTES", 0)
 	if err != nil {

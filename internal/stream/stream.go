@@ -30,6 +30,8 @@ type Config struct {
 }
 
 // DefaultConfig returns production defaults from the design plan.
+// config.Load caps NATS_DUPLICATE_WINDOW at the 48h MaxAge here (nats-server
+// rejects Duplicates > MaxAge at provisioning) — keep the two in step.
 func DefaultConfig() Config {
 	return Config{
 		Replicas:        1,

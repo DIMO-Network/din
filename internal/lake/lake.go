@@ -119,6 +119,9 @@ type Lake struct {
 	// encrypted records whether the catalog was attached ENCRYPTED, so paths like
 	// backfill can warn when they register data that won't be encrypted at rest.
 	encrypted bool
+	// pgCatalog records whether the catalog is PostgreSQL-backed, gating the
+	// boot-time connection-budget probe (CatalogMaxConnections).
+	pgCatalog bool
 }
 
 // lakeConnMaxLifetime recycles pooled DuckDB connections by age so a poisoned
@@ -169,7 +172,7 @@ func Open(ctx context.Context, cfg Config) (*Lake, error) {
 	// never reaps one mid-use.
 	db.SetConnMaxLifetime(lakeConnMaxLifetime)
 
-	l := &Lake{db: db, encrypted: cfg.Encrypted}
+	l := &Lake{db: db, encrypted: cfg.Encrypted, pgCatalog: isPostgresDSN(cfg.CatalogDSN)}
 	if err := l.bootstrap(ctx, cfg); err != nil {
 		_ = db.Close()
 		return nil, err

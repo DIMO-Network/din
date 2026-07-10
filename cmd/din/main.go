@@ -210,6 +210,40 @@ func lakeConfig(settings config.Settings) lake.Config {
 	}
 }
 
+// logCatalogConnBudget emits this pod's worst-case PG-catalog connection demand
+// at boot — ALWAYS, so ops can read the (partitions*writer_conns+2)*2 formula
+// off the logs — and escalates to a loud warning when one pod alone would take
+// more than a quarter of the server's max_connections (scale review #11; see
+// lake.CatalogConnBudget for the heuristic). Best-effort: an unreadable
+// max_connections logs and moves on, never blocks boot.
+func logCatalogConnBudget(ctx context.Context, lk *lake.Lake, settings config.Settings, log zerolog.Logger) {
+	maxConns, err := lk.CatalogMaxConnections(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("could not read catalog max_connections; skipping the connection budget check")
+		return
+	}
+	if maxConns == 0 {
+		return // file catalog — nothing to budget against
+	}
+	podConns, warn := lake.CatalogConnBudget(settings.NATSStreamPartitions, settings.LakeWriterConnections, maxConns)
+	evt := log.Info()
+	if warn {
+		evt = log.Warn()
+	}
+	evt = evt.Int("partitions", settings.NATSStreamPartitions).
+		Int("writer_connections", settings.LakeWriterConnections).
+		Int("duckdb_pool_max_conns", lakeConfig(settings).MaxConns).
+		Int("pod_pg_conns_worst_case", podConns).
+		Int("pg_max_connections", maxConns)
+	if warn {
+		evt.Msg("PG catalog connection budget EXCEEDED: this pod's worst case is more than a quarter of max_connections — " +
+			"din replicas + dq + maintenance together will exhaust the catalog; lower NATS_STREAM_PARTITIONS / " +
+			"LAKE_WRITER_CONNECTIONS, raise max_connections, or front the catalog with PgBouncer")
+		return
+	}
+	evt.Msg("PG catalog connection budget: worst case is (partitions*writer_conns+2)*2 libpq conns per pod")
+}
+
 // maintConfig builds the maintainer config from settings. Single source of
 // truth so every caller plumbs the same fields — notably ConsumerStaleness,
 // which gates how long a lagging consumer (dq) is protected from snapshot
@@ -325,6 +359,7 @@ func run(log zerolog.Logger) error {
 		return err
 	}
 	defer lk.Close() //nolint:errcheck
+	logCatalogConnBudget(ctx, lk, settings, log)
 
 	if settings.BlobBucket == "" {
 		return errors.New("BLOB_BUCKET is required")

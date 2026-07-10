@@ -224,7 +224,7 @@ func newPipeline(t *testing.T, partitions, writerConns int) *pipeline {
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg := stream.DefaultConfig()
 	cfg.Partitions = partitions
-	rawStreams, err := stream.EnsureStreams(ctx, js, cfg)
+	rawStreams, err := stream.EnsureStreams(ctx, js, cfg, zerolog.Nop())
 	require.NoError(t, err)
 
 	lk, err := lake.Open(ctx, lake.Config{
@@ -712,7 +712,7 @@ func publishBench(t *testing.T, partitions, conc int, stored []*cloudevent.Store
 	ctx := context.Background()
 	cfg := stream.DefaultConfig()
 	cfg.Partitions = partitions
-	_, err = stream.EnsureStreams(ctx, js, cfg)
+	_, err = stream.EnsureStreams(ctx, js, cfg, zerolog.Nop())
 	require.NoError(t, err)
 
 	pub := stream.NewPublisher(js, partitions)

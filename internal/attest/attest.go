@@ -264,4 +264,3 @@ func verifyEOASignature(signature []byte, msgHash []byte, source common.Address)
 	recoveredAddress := crypto.PubkeyToAddress(*pubKey)
 	return source == recoveredAddress, nil
 }
-

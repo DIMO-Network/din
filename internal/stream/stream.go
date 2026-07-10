@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/rs/zerolog"
 )
 
 // Config controls the INGEST_RAW stream provisioning.
@@ -45,9 +46,18 @@ func DefaultConfig() Config {
 // INGEST_RAW_PNNN beyond the current count would silently strand its unacked
 // backlog until MaxAge discards it (H12). Rescaling is a drain-and-delete
 // operation — see docs/wal-partition-rescale.md.
-func EnsureStreams(ctx context.Context, js jetstream.JetStream, cfg Config) ([]jetstream.Stream, error) {
+func EnsureStreams(ctx context.Context, js jetstream.JetStream, cfg Config, log zerolog.Logger) ([]jetstream.Stream, error) {
 	if cfg.Partitions <= 0 {
 		cfg.Partitions = 1
+	}
+	if cfg.MaxBytes == 0 {
+		// LOUD by design: with no MaxBytes the DiscardNew backstop below NEVER
+		// engages — the 503+Retry-After backpressure devices rely on only appears
+		// under disk pressure, after the volume is already nearly full (scale
+		// review #21). The WAL is then bounded only by MaxAge (48h) and the disk.
+		log.Warn().Msg("NATS_STREAM_MAX_BYTES=0: DiscardNew backpressure disabled — " +
+			"stream bounded only by MaxAge and the disk; a sustained sink stall fills the volume " +
+			"before any publish is rejected. Set a per-partition MaxBytes sized to the NATS volume.")
 	}
 	if err := checkStaleStreams(ctx, js, cfg.Partitions); err != nil {
 		return nil, err

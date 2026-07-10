@@ -89,7 +89,7 @@ func setup(t *testing.T) (jetstream.JetStream, jetstream.Consumer) {
 	require.NoError(t, err)
 
 	ctx := context.Background()
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 	cons, err := streams[0].CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
 		Durable:       "parquet-sink",

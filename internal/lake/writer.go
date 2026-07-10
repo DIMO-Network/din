@@ -117,13 +117,14 @@ func (w *Writer) WriteBundle(ctx context.Context, events []cloudevent.StoredEven
 	// age reaper (lake.go) never touches a checked-out conn — without this the
 	// same dead conn is reused forever and every write fails until the sink's
 	// CommitFailureWindow restart, up to a 10-minute silent stall (scale review
-	// #10). Close the dead conn, re-pin a fresh one, and re-run the bundle ONCE
-	// (the commit-conflict retry still applies inside). The failed attempt may
-	// have committed before the socket died (indeterminate commit), so the
-	// re-run can duplicate rows — within the writer's documented at-least-once
-	// contract (readers dedup). Mutating wc.conn is safe: wc.mu is held for the
-	// whole call and by Close.
-	_ = wc.conn.Close()
+	// #10). DESTROY the dead conn (destroyPinnedConn — a bare Close would hand
+	// it back to the pool for the re-pin below to draw again), re-pin a fresh
+	// one, and re-run the bundle ONCE (the commit-conflict retry still applies
+	// inside). The failed attempt may have committed before the socket died
+	// (indeterminate commit), so the re-run can duplicate rows — within the
+	// writer's documented at-least-once contract (readers dedup). Mutating
+	// wc.conn is safe: wc.mu is held for the whole call and by Close.
+	destroyPinnedConn(wc.conn)
 	fresh, connErr := w.db.Conn(ctx)
 	if connErr != nil {
 		// Surface both faults and leave the closed conn pinned: it fails the
@@ -137,12 +138,30 @@ func (w *Writer) WriteBundle(ctx context.Context, events []cloudevent.StoredEven
 	}, isCommitConflict)
 }
 
+// destroyPinnedConn tears down a dead pinned conn so its driver connection is
+// DESTROYED, never returned to the pool. A bare (*sql.Conn).Close would
+// re-pool it: duckdb-go implements neither driver.Validator nor
+// driver.SessionResetter, so database/sql has no way to see the conn is dead,
+// and the pool's free list is LIFO — the most recently returned conn is handed
+// out first, so the re-pin that follows would usually draw the SAME dead conn
+// back, and until the 30m max-lifetime reaper expired it any other pool user
+// (maintenance, backfill) could check the poison out too. Returning
+// driver.ErrBadConn from Raw marks the conn bad, which makes database/sql
+// close the driver conn on release instead of pooling it; the follow-up Close
+// is then a no-op on the already-torn-down handle.
+func destroyPinnedConn(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
 // isConnLoss reports whether err is the connection-death class: the pinned
 // conn (or the libpq catalog socket inside it) is gone and no retry on the
 // SAME conn can ever succeed — the one class WriteBundle answers by re-pinning.
 // Deliberately conservative; every matched pattern is a socket-level failure:
 //   - driver.ErrBadConn — database/sql's own bad-connection signal
 //   - sql.ErrConnDone — a conn already closed (a failed re-pin's leftover)
+//   - "closed connection" — duckdb-go's errClosedCon: the embedded driver
+//     conn under the handle is already gone
 //   - io.EOF / "unexpected eof" — the peer vanished mid-protocol
 //   - "connection reset" / "broken pipe" — TCP RST / write on a closed socket
 //   - libpq's loss messages, surfaced verbatim through DuckDB's postgres
@@ -163,6 +182,7 @@ func isConnLoss(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	for _, pattern := range []string{
+		"closed connection",
 		"unexpected eof",
 		"connection reset",
 		"broken pipe",

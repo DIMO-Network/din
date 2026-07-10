@@ -23,11 +23,13 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// erc1271CallTimeout bounds the on-chain ERC-1271 eth_call. It runs on the
-// request ctx, but the HTTP WriteTimeout only sets a socket write deadline — it
-// does not cancel ctx — so without an explicit bound a slow or unresponsive
-// RPC_URL pins the ingest handler goroutine indefinitely, letting one client
-// amplify each cheap request into an unbounded upstream wait.
+// erc1271CallTimeout bounds the on-chain ERC-1271 eth_call. The call runs on a
+// ctx DETACHED from the requester (the singleflight fn strips cancellation so
+// a flight leader's disconnect can't poison the waiters sharing its result),
+// so this deadline is the only bound on the flight — without it a slow or
+// unresponsive RPC_URL would pin the flight, its semaphore slot, and every
+// collapsed waiter indefinitely (the HTTP WriteTimeout only sets a socket
+// write deadline; it never cancels a handler ctx).
 const erc1271CallTimeout = 5 * time.Second
 
 const (
@@ -147,16 +149,22 @@ func (v *Verifier) verifyERC1271Signature(ctx context.Context, signature []byte,
 		return valid, nil
 	}
 	// Collapse concurrent identical verifications to one in-flight eth_call.
-	// The flight leader's ctx serves every waiter — acceptable, since each call
-	// is independently bounded by erc1271CallTimeout and a canceled flight just
-	// makes the waiters retry-able.
+	// The flight's outcome is SHARED by every collapsed caller, so it must not
+	// die with whoever happened to arrive first: singleflight runs this fn on
+	// the LEADER's request ctx, and a leader whose client disconnects mid-call
+	// would fan its context.Canceled out to every waiter — correlated failures
+	// for requests that would have succeeded. Detach the flight from the
+	// leader's lifetime (WithoutCancel keeps ctx values, drops cancellation);
+	// erc1271Call re-applies erc1271CallTimeout on the detached ctx, so the
+	// call — and the semaphore Acquire inside it — stays bounded without being
+	// tied to any one caller.
 	result, err, _ := v.erc1271Flight.Do(key, func() (any, error) {
 		// Re-check under the flight: a flight that completed between our miss
 		// and Do has already cached the verdict.
 		if valid, ok := v.erc1271Cache.get(key); ok {
 			return valid, nil
 		}
-		valid, err := v.erc1271Call(ctx, signature, msgHash, source)
+		valid, err := v.erc1271Call(context.WithoutCancel(ctx), signature, msgHash, source)
 		if err != nil {
 			// RPC faults are NOT cached — the next attempt should retry the
 			// chain, not inherit a transient outage as a verdict.
@@ -179,13 +187,15 @@ func (v *Verifier) erc1271Call(ctx context.Context, signature []byte, msgHash co
 		return false, fmt.Errorf("failed to connect to address: %s: %w", source, err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, erc1271CallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, v.erc1271Timeout)
 	defer cancel()
 	// The cap is the only bound against a spray of DISTINCT sources (each a
 	// fresh key that bypasses cache and singleflight). Acquire within the call
-	// deadline: still full when it fires means the RPC tier is saturated or
-	// degraded, so shed the request as retryable (ErrUnavailable → the
-	// handler's 503+Retry-After) instead of queueing more goroutines onto it.
+	// deadline — on the DETACHED ctx, so a queued flight that waiters share is
+	// never abandoned by its leader's disconnect: still full when it fires
+	// means the RPC tier is saturated or degraded, so shed the request as
+	// retryable (ErrUnavailable → the handler's 503+Retry-After) instead of
+	// queueing more goroutines onto it.
 	if err := v.rpcSem.Acquire(ctx, 1); err != nil {
 		return false, fmt.Errorf("%w: erc1271 verification capacity (%d concurrent calls) still full at deadline: %w",
 			ErrUnavailable, v.rpcMaxConcurrent, err)

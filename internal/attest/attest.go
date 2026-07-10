@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/DIMO-Network/cloudevent"
 	"github.com/DIMO-Network/din/internal/convert"
@@ -67,6 +68,9 @@ type Verifier struct {
 	erc1271Flight    singleflight.Group
 	rpcSem           *semaphore.Weighted
 	rpcMaxConcurrent int
+	// erc1271Timeout bounds each eth_call flight (erc1271CallTimeout in prod);
+	// a field only so tests can shrink it without waiting out real seconds.
+	erc1271Timeout time.Duration
 }
 
 // NewVerifier dials rpcURL and returns a Verifier backed by that client.
@@ -92,6 +96,7 @@ func NewVerifierWithBackend(backend bind.ContractBackend, rpcMaxConcurrent int, 
 		erc1271Cache:     newERC1271Cache(),
 		rpcSem:           semaphore.NewWeighted(int64(rpcMaxConcurrent)),
 		rpcMaxConcurrent: rpcMaxConcurrent,
+		erc1271Timeout:   erc1271CallTimeout,
 	}
 }
 

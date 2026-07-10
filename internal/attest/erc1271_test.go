@@ -175,36 +175,84 @@ func TestVerifyERC1271_ConcurrentIdenticalCallsCollapse(t *testing.T) {
 	assert.Equal(t, 1, backend.callCount(), "concurrent identical verifications must collapse to one eth_call")
 }
 
-// The concurrency cap bounds eth_calls across DISTINCT keys — the spray-of-
-// sources case that cache and singleflight cannot help with. A caller that
-// cannot acquire a slot before its deadline must get a RETRYABLE error
-// (ErrUnavailable → 503), never an unbounded queue onto a degraded RPC.
-func TestVerifyERC1271_ConcurrencyCapMapsToRetryableUnavailable(t *testing.T) {
+// A flight LEADER whose client disconnects mid-call must not poison the
+// waiters sharing the flight: singleflight hands every collapsed caller the
+// leader's result, so a flight running on the leader's request ctx would fan
+// the leader's context.Canceled out as correlated failures for requests that
+// would have succeeded. The shared eth_call is detached from the leader's
+// lifetime (bounded by erc1271CallTimeout instead), so a waiter still gets
+// the real verification result.
+func TestVerifyERC1271_LeaderCancellationDoesNotPoisonWaiters(t *testing.T) {
 	t.Parallel()
 	backend := &fakeBackend{
 		result:  magicResult(),
 		entered: make(chan struct{}, 1),
 		block:   make(chan struct{}),
 	}
-	v := NewVerifierWithBackend(backend, 1, zerolog.Nop()) // cap = 1 slot
+	v := NewVerifierWithBackend(backend, 0, zerolog.Nop())
 
-	holdDone := make(chan error, 1)
+	sig := []byte("sig")
+	hash := common.HexToHash("0x07")
+	source := common.HexToAddress("0x11")
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
 	go func() {
-		_, err := v.verifyERC1271Signature(context.Background(), []byte("sig"), common.HexToHash("0x05"), common.HexToAddress("0xEE"))
-		holdDone <- err
+		defer close(leaderDone)
+		_, _ = v.verifyERC1271Signature(leaderCtx, sig, hash, source)
 	}()
-	<-backend.entered // the slot is held inside the backend call
+	<-backend.entered // the leader is inside the blocked backend call
 
-	// A different source (distinct key — no cache, no singleflight) with a short
-	// deadline: the full semaphore must shed it as retryable, not queue forever.
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	_, err := v.verifyERC1271Signature(ctx, []byte("sig"), common.HexToHash("0x06"), common.HexToAddress("0xFF"))
-	require.ErrorIs(t, err, ErrUnavailable, "a full concurrency cap at deadline must map to the retryable 503 class")
-
+	var waiterOK bool
+	var waiterErr error
+	waiterDone := make(chan struct{})
+	go func() {
+		defer close(waiterDone)
+		waiterOK, waiterErr = v.verifyERC1271Signature(context.Background(), sig, hash, source)
+	}()
+	// Give the waiter time to join the flight before the leader's client
+	// disconnects — singleflight exposes no join hook, so this is the one
+	// nondeterministic beat: a late waiter would hit the cache instead, which
+	// passes vacuously but never falsely fails.
+	time.Sleep(100 * time.Millisecond)
+	cancelLeader()
 	close(backend.block)
-	require.NoError(t, <-holdDone)
-	assert.Equal(t, 1, backend.callCount(), "the shed request must never have reached the backend")
+
+	<-waiterDone
+	require.NoError(t, waiterErr, "a waiter must not inherit the leader's cancellation")
+	assert.True(t, waiterOK, "the waiter must receive the real verification result")
+	<-leaderDone // the leader's own result is moot — its client is gone
+	assert.Equal(t, 1, backend.callCount(), "the collapsed flight must still be a single eth_call")
+}
+
+// The concurrency cap bounds eth_calls across DISTINCT keys — the spray-of-
+// sources case that cache and singleflight cannot help with. A caller that
+// cannot get a slot before the CALL timeout must get a RETRYABLE error
+// (ErrUnavailable → 503), never an unbounded queue onto a degraded RPC. The
+// shed deadline is the call timeout, not the caller's own ctx: the flight is
+// detached from its leader (see the leader-cancellation test above), so even
+// an already-disconnected caller cannot abandon a queued flight that others
+// may be waiting on.
+func TestVerifyERC1271_ConcurrencyCapMapsToRetryableUnavailable(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{result: magicResult()}
+	v := NewVerifierWithBackend(backend, 1, zerolog.Nop()) // cap = 1 slot
+	v.erc1271Timeout = 150 * time.Millisecond              // shrink the shed deadline (prod: erc1271CallTimeout)
+
+	// Occupy the only slot, standing in for a long-running eth_call holding it.
+	require.NoError(t, v.rpcSem.Acquire(context.Background(), 1))
+	defer v.rpcSem.Release(1)
+
+	// A distinct source (no cache, no singleflight) whose client is ALREADY
+	// gone: the flight must still wait out the detached call timeout for a
+	// slot — not bail with the caller's context.Canceled — and then shed as
+	// retryable.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := v.verifyERC1271Signature(cancelled, []byte("sig"), common.HexToHash("0x06"), common.HexToAddress("0xFF"))
+	require.ErrorIs(t, err, ErrUnavailable, "a full concurrency cap at the call deadline must map to the retryable 503 class")
+	assert.NotErrorIs(t, err, context.Canceled, "the queued flight must be bounded by the call timeout, not abandoned with its caller")
+	assert.Equal(t, 0, backend.callCount(), "the shed request must never have reached the backend")
 }
 
 // The cache is bounded: filling it past the max must never grow the map beyond

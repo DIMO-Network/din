@@ -39,6 +39,13 @@ const (
 	// signer rotation) so they cache long; negative results cache SHORT so a
 	// source that becomes valid — a just-deployed smart account, a rotated
 	// signer — isn't locked out for ten minutes by one early rejection.
+	//
+	// SECURITY TRADE: the positive TTL is also the revocation window. A signer
+	// rotated out of — or compromised on — an ERC-1271 contract keeps
+	// validating here for up to the positive TTL after the on-chain
+	// revocation, because the cached verdict is served without re-checking the
+	// contract. Lower it if signer revocation must bite tighter, at the cost
+	// of proportionally more eth_calls against RPC_URL.
 	erc1271PositiveTTL = 10 * time.Minute
 	erc1271NegativeTTL = time.Minute
 

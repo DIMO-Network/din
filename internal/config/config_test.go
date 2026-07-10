@@ -33,6 +33,18 @@ func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
 	return s
 }
 
+// NATS_DUPLICATE_WINDOW tunes the INGEST_RAW dedup horizon: it must exceed the
+// slowest device's retry backoff after an unobserved publish success, or the
+// retry lands outside the window and dedups nowhere (scale review #16).
+func TestLoad_NATSDuplicateWindow(t *testing.T) {
+	if got := loadWithRequiredEnv(t, nil).NATSDuplicateWindow; got != 2*time.Minute {
+		t.Fatalf("default NATSDuplicateWindow = %v, want 2m", got)
+	}
+	if got := loadWithRequiredEnv(t, map[string]string{"NATS_DUPLICATE_WINDOW": "10m"}).NATSDuplicateWindow; got != 10*time.Minute {
+		t.Fatalf("NATSDuplicateWindow override = %v, want 10m", got)
+	}
+}
+
 // ATTEST_RPC_MAX_CONCURRENT caps concurrent ERC-1271 eth_calls — event.Source
 // (the call target) is caller-controlled, so the cap must exist out of the box
 // (scale review #3).

@@ -112,12 +112,20 @@ func New(cfg Config, js jetstream.JetStream, log zerolog.Logger) *Bridge {
 	return &Bridge{cfg: cfg, js: js, log: log.With().Str("component", "decodestream").Logger()}
 }
 
-// EnsureStreams provisions the decoded streams BYTE-COMPATIBLE with
-// vehicle-triggers-api's own provisioning (internal/nats/provision.go):
-// both sides CreateOrUpdateStream the same names, so any config drift
-// makes the stream definition flap on every alternating restart.
-func (b *Bridge) EnsureStreams(ctx context.Context) error {
-	for _, sc := range []jetstream.StreamConfig{
+// decodedDuplicateWindow pins the decoded streams' Nats-Msg-Id dedup horizon
+// EXPLICITLY. TRAP: a stream config with no Duplicates silently inherits the
+// server default min(2m, MaxAge) — the same 2m today, but any future MaxAge
+// drop below 2m would silently shrink the horizon the bridge's replay collapse
+// (publishJSONAsync's deterministic Nats-Msg-Id) depends on (scale review #16).
+// 2m equals the implicit value vehicle-triggers-api's own provisioning resolves
+// to, so pinning it stays byte-compatible (no config flap).
+const decodedDuplicateWindow = 2 * time.Minute
+
+// streamConfigs are the decoded-stream definitions EnsureStreams provisions.
+// Built by a pure method so tests can assert config invariants without a
+// server.
+func (b *Bridge) streamConfigs() []jetstream.StreamConfig {
+	return []jetstream.StreamConfig{
 		{
 			Name:        SignalsStreamName,
 			Subjects:    []string{signalSubjectPrefix + ".>"},
@@ -126,6 +134,7 @@ func (b *Bridge) EnsureStreams(ctx context.Context) error {
 			Discard:     jetstream.DiscardOld,
 			MaxAge:      24 * time.Hour,
 			MaxBytes:    b.cfg.SignalsMaxBytes,
+			Duplicates:  decodedDuplicateWindow,
 			Replicas:    b.cfg.Replicas,
 			Description: "DIMO vehicle signal telemetry",
 		},
@@ -137,10 +146,19 @@ func (b *Bridge) EnsureStreams(ctx context.Context) error {
 			Discard:     jetstream.DiscardOld,
 			MaxAge:      24 * time.Hour,
 			MaxBytes:    b.cfg.EventsMaxBytes,
+			Duplicates:  decodedDuplicateWindow,
 			Replicas:    b.cfg.Replicas,
 			Description: "DIMO vehicle events",
 		},
-	} {
+	}
+}
+
+// EnsureStreams provisions the decoded streams BYTE-COMPATIBLE with
+// vehicle-triggers-api's own provisioning (internal/nats/provision.go):
+// both sides CreateOrUpdateStream the same names, so any config drift
+// makes the stream definition flap on every alternating restart.
+func (b *Bridge) EnsureStreams(ctx context.Context) error {
+	for _, sc := range b.streamConfigs() {
 		if _, err := b.js.CreateOrUpdateStream(ctx, sc); err != nil {
 			return fmt.Errorf("creating %s stream: %w", sc.Name, err)
 		}

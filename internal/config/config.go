@@ -84,6 +84,13 @@ type Settings struct {
 	// hard backstop so a prolonged sink stall can't grow the WAL without bound
 	// before MaxAge (48h) reclaims it. 0 (default) = unlimited.
 	NATSStreamMaxBytes int64
+	// NATSDuplicateWindow is the INGEST_RAW Nats-Msg-Id dedup horizon (default
+	// 2m). It must EXCEED the slowest device's retry backoff after an
+	// unobserved publish success — a retry landing outside the window dedups
+	// nowhere: duplicate raw lake row AND duplicate decoded signal to
+	// vehicle-triggers (scale review #16). Raise it together with any device
+	// backoff-ladder change; the cost is JetStream's per-stream dedup state.
+	NATSDuplicateWindow time.Duration // NATS_DUPLICATE_WINDOW
 	// SignalsMaxBytes / EventsMaxBytes are the on-disk backstops for the decoded
 	// DIMO_SIGNALS / DIMO_EVENTS streams. 0 (default) keeps the prod-sized caps
 	// that match vehicle-triggers-api; lower them on small nodes whose JetStream
@@ -304,6 +311,10 @@ func Load() (Settings, error) {
 		return s, err
 	}
 	s.NATSStreamMaxBytes = int64(maxBytes)
+
+	if s.NATSDuplicateWindow, err = envDuration("NATS_DUPLICATE_WINDOW", 2*time.Minute); err != nil {
+		return s, err
+	}
 
 	signalsMax, err := envUint("SIGNALS_MAX_BYTES", 0)
 	if err != nil {

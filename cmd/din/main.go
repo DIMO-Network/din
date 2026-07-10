@@ -346,6 +346,7 @@ func run(log zerolog.Logger) error {
 	streamCfg.Replicas = settings.NATSReplicas
 	streamCfg.Partitions = settings.NATSStreamPartitions
 	streamCfg.MaxBytes = settings.NATSStreamMaxBytes
+	streamCfg.DuplicateWindow = settings.NATSDuplicateWindow
 	rawStreams, err := stream.EnsureStreams(ctx, js, streamCfg)
 	if err != nil {
 		return err

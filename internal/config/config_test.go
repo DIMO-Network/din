@@ -1,10 +1,49 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// loadWithRequiredEnv runs Load with the minimum required environment plus any
+// extra overrides — the wiring-level counterpart to the pure-function tests
+// below, so a new setting's default and env override are both pinned.
+func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
+	t.Helper()
+	dir := t.TempDir()
+	base := map[string]string{
+		"DUCKLAKE_CATALOG_DSN":    filepath.Join(dir, "meta.ducklake"),
+		"DUCKLAKE_DATA_PATH":      filepath.Join(dir, "data"),
+		"VEHICLE_NFT_ADDRESS":     "0x45fbCD3ef7361d156e8b16F5538AE36DEdf61Da8",
+		"AFTERMARKET_NFT_ADDRESS": "0x325b45949C833986bC98e98a49F3CA5C5c4643B5",
+		"SYNTHETIC_NFT_ADDRESS":   "0x78513c8CB4D6B6079f813850376bc9c7fc8aE67f",
+	}
+	for k, v := range base {
+		t.Setenv(k, v)
+	}
+	for k, v := range extra {
+		t.Setenv(k, v)
+	}
+	s, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	return s
+}
+
+// ATTEST_RPC_MAX_CONCURRENT caps concurrent ERC-1271 eth_calls — event.Source
+// (the call target) is caller-controlled, so the cap must exist out of the box
+// (scale review #3).
+func TestLoad_AttestRPCMaxConcurrent(t *testing.T) {
+	if got := loadWithRequiredEnv(t, nil).AttestRPCMaxConcurrent; got != 16 {
+		t.Fatalf("default AttestRPCMaxConcurrent = %d, want 16", got)
+	}
+	if got := loadWithRequiredEnv(t, map[string]string{"ATTEST_RPC_MAX_CONCURRENT": "4"}).AttestRPCMaxConcurrent; got != 4 {
+		t.Fatalf("AttestRPCMaxConcurrent override = %d, want 4", got)
+	}
+}
 
 // S3_KMS_KEY_ID must be a KMS ARN: DuckLake's S3 secret KMS_KEY_ID wants the full
 // ARN form, so a bare key-id or typo is rejected at config load rather than 400ing

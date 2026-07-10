@@ -274,7 +274,11 @@ func (h *Handlers) writeError(w http.ResponseWriter, err error) {
 		http.Error(w, "authorization temporarily unavailable", http.StatusServiceUnavailable)
 	case errors.Is(err, convert.ErrValidation):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, stream.ErrUnavailable):
+	// attest.ErrUnavailable is the same retryable class from the other side of
+	// the handler: the ERC-1271 eth_call concurrency cap was still full at the
+	// deadline (scale review #3), so shed with the identical 503+Retry-After
+	// contract rather than a hard 500.
+	case errors.Is(err, stream.ErrUnavailable), errors.Is(err, attest.ErrUnavailable):
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "ingest temporarily unavailable", http.StatusServiceUnavailable)
 	default:

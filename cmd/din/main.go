@@ -344,7 +344,7 @@ func run(log zerolog.Logger) error {
 		SyntheticNFTAddress:   settings.SyntheticNFTAddress,
 	}
 	converter := convert.NewConverter(log, convertCfg)
-	verifier, err := attest.NewVerifier(settings.RPCURL, log)
+	verifier, err := attest.NewVerifier(settings.RPCURL, settings.AttestRPCMaxConcurrent, log)
 	if err != nil {
 		return err
 	}

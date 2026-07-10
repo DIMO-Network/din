@@ -65,6 +65,12 @@ type Settings struct {
 	AftermarketNFTAddress common.Address
 	SyntheticNFTAddress   common.Address
 	RPCURL                string // for ERC-1271 attestation checks
+	// AttestRPCMaxConcurrent caps concurrent ERC-1271 eth_calls against RPC_URL.
+	// The call target (event.Source) is caller-controlled, so without a cap a
+	// spray of distinct sources opens one synchronous RPC round-trip each —
+	// unbounded fan-out into a single upstream (scale review #3). Requests shed
+	// past the cap get a retryable 503. 0 takes the attest package default (16).
+	AttestRPCMaxConcurrent int // ATTEST_RPC_MAX_CONCURRENT
 
 	// NATS.
 	NATSMode     string // embedded | external
@@ -271,6 +277,12 @@ func Load() (Settings, error) {
 		return s, err
 	}
 	s.RateLimitBurst = int(burst)
+
+	attestRPC, err := envUint("ATTEST_RPC_MAX_CONCURRENT", 16)
+	if err != nil {
+		return s, err
+	}
+	s.AttestRPCMaxConcurrent = int(attestRPC)
 
 	replicas, err := envUint("NATS_REPLICAS", 1)
 	if err != nil {

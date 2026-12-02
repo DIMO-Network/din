@@ -105,16 +105,6 @@ func TestCheck_ValidVariants(t *testing.T) {
 		"year bounds": func(ev map[string]any) {
 			ev["data"].(map[string]any)["year"] = 1900
 		},
-		"another document type": func(ev map[string]any) {
-			ev["type"] = "dimo.document.vehicle.registration"
-			ev["data"] = map[string]any{"anything": true}
-		},
-		"another document type, base64": func(ev map[string]any) {
-			ev["type"] = "dimo.document.vehicle.registration"
-			ev["datacontenttype"] = "application/pdf"
-			delete(ev, "data")
-			ev["data_base64"] = "JVBERi0xLjQK"
-		},
 	}
 	for name, edit := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -162,7 +152,20 @@ func TestCheck_Invalid(t *testing.T) {
 		return func(ev map[string]any) { edit(ev["data"].(map[string]any)) }
 	}
 	cases := map[string]func(map[string]any){
-		"wrong type":            func(ev map[string]any) { ev["type"] = "dimo.status" },
+		"wrong type": func(ev map[string]any) { ev["type"] = "dimo.status" },
+		// Only the thing definition has an owner on the v2 path: a car's
+		// controller must not write a registration or other document that apps
+		// holding documents:read would take as authoritative.
+		"another document type": func(ev map[string]any) {
+			ev["type"] = "dimo.document.vehicle.registration"
+			ev["data"] = map[string]any{"anything": true}
+		},
+		"another document type, base64": func(ev map[string]any) {
+			ev["type"] = "dimo.document.vehicle.registration"
+			ev["datacontenttype"] = "application/pdf"
+			delete(ev, "data")
+			ev["data_base64"] = "JVBERi0xLjQK"
+		},
 		"bare document prefix":  func(ev map[string]any) { ev["type"] = "dimo.document." },
 		"document type invalid": func(ev map[string]any) { ev["type"] = "dimo.document.a*b" },
 		"no type":               func(ev map[string]any) { delete(ev, "type") },

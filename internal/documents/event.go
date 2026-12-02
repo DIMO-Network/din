@@ -62,6 +62,12 @@ func Check(tok *Token, body []byte) (cloudevent.RawEvent, error) {
 	if !documentType.MatchString(ev.Type) {
 		return ev, fmt.Errorf("%w: type %q is not a dimo.document.* type", convert.ErrValidation, ev.Type)
 	}
+	// Only the thing definition has an owner on this path for now: another
+	// document type written by a car's controller (a registration, say) would
+	// read to apps holding documents:read as if an issuer had attested it.
+	if ev.Type != TypeThingDefinition {
+		return ev, fmt.Errorf("%w: type %q is not accepted here; only %s", convert.ErrValidation, ev.Type, TypeThingDefinition)
+	}
 	if !didDIMO.MatchString(ev.Subject) {
 		return ev, fmt.Errorf("%w: subject must be a did:dimo car", convert.ErrValidation)
 	}

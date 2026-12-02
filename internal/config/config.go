@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -43,6 +44,20 @@ type Settings struct {
 	// SourcesGrantTTL is how long a grant answer is reused per (source,
 	// vehicle); it bounds how late a revocation takes effect.
 	SourcesGrantTTL time.Duration // SOURCES_GRANT_TTL, default 1m
+
+	// Documents: POST /v2/documents on the attestation listener, where a
+	// person writes documents about a did:dimo car they control, under an
+	// access token from dauth's /exchange (DPoP-bound, aud din, holding
+	// documents:write). Empty DocumentsJWKSURL leaves the route off.
+	DocumentsIssuerURL string // DOCUMENTS_TOKEN_ISSUER_URL: dauth's EXCHANGE_ISSUER, e.g. https://dauth.dimo.zone/exchange
+	DocumentsJWKSURL   string // DOCUMENTS_TOKEN_JWK_KEY_SET_URL: dauth's <public URL>/exchange/keys
+	DocumentsAudience  string // DOCUMENTS_TOKEN_AUDIENCE: the aud tokens must carry, default din
+	// DocumentsPublicURL is the origin clients address din's attestation
+	// listener at, for the DPoP proof's htu behind a proxy. Empty uses the
+	// request's Host and X-Forwarded-Proto.
+	DocumentsPublicURL string // DOCUMENTS_PUBLIC_URL
+	// DocumentsCORSOrigins are the browser origins that may call the route.
+	DocumentsCORSOrigins []string // DOCUMENTS_CORS_ORIGINS, comma-separated
 
 	// Chain / module registry.
 	ChainID               uint64 // DIMO_REGISTRY_CHAIN_ID
@@ -356,6 +371,9 @@ func Load() (Settings, error) {
 	if s.SourcesGrantTTL, err = time.ParseDuration(env("SOURCES_GRANT_TTL", "1m")); err != nil || s.SourcesGrantTTL <= 0 {
 		return s, fmt.Errorf("SOURCES_GRANT_TTL must be a positive duration: %q", os.Getenv("SOURCES_GRANT_TTL"))
 	}
+	if err := s.loadDocuments(); err != nil {
+		return s, err
+	}
 	skew := env("ALLOWABLE_TIME_SKEW", "5m")
 	if s.AllowableTimeSkew, err = time.ParseDuration(skew); err != nil {
 		return s, fmt.Errorf("parsing ALLOWABLE_TIME_SKEW: %w", err)
@@ -392,6 +410,57 @@ func Load() (Settings, error) {
 		return s, err
 	}
 	return s, nil
+}
+
+// defaultDocumentsCORSOrigins are the dev login and a local login.
+const defaultDocumentsCORSOrigins = "https://login.dev.dimo.org,http://localhost:3000"
+
+// loadDocuments reads the /v2/documents settings. The route is off without a
+// JWKS URL; with one, dauth's issuer is required too, and both must be
+// absolute URLs.
+func (s *Settings) loadDocuments() error {
+	s.DocumentsIssuerURL = os.Getenv("DOCUMENTS_TOKEN_ISSUER_URL")
+	s.DocumentsJWKSURL = os.Getenv("DOCUMENTS_TOKEN_JWK_KEY_SET_URL")
+	s.DocumentsAudience = env("DOCUMENTS_TOKEN_AUDIENCE", "din")
+	s.DocumentsPublicURL = os.Getenv("DOCUMENTS_PUBLIC_URL")
+	s.DocumentsCORSOrigins = nil
+	for _, o := range strings.Split(env("DOCUMENTS_CORS_ORIGINS", defaultDocumentsCORSOrigins), ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			s.DocumentsCORSOrigins = append(s.DocumentsCORSOrigins, o)
+		}
+	}
+	if s.DocumentsJWKSURL == "" && s.DocumentsIssuerURL == "" {
+		return nil
+	}
+	if s.DocumentsJWKSURL == "" || s.DocumentsIssuerURL == "" {
+		return errors.New("DOCUMENTS_TOKEN_ISSUER_URL and DOCUMENTS_TOKEN_JWK_KEY_SET_URL go together: dauth's /exchange issuer and its JWKS")
+	}
+	for name, v := range map[string]string{
+		"DOCUMENTS_TOKEN_ISSUER_URL":      s.DocumentsIssuerURL,
+		"DOCUMENTS_TOKEN_JWK_KEY_SET_URL": s.DocumentsJWKSURL,
+	} {
+		if !isAbsoluteURL(v) {
+			return fmt.Errorf("%s must be an absolute URL, got %q", name, v)
+		}
+	}
+	if v := s.DocumentsPublicURL; v != "" {
+		u, err := url.Parse(v)
+		if err != nil || !isAbsoluteURL(v) || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" {
+			return fmt.Errorf("DOCUMENTS_PUBLIC_URL must be an origin such as https://din-attest.example, got %q", v)
+		}
+	}
+	for _, o := range s.DocumentsCORSOrigins {
+		if !isAbsoluteURL(o) {
+			return fmt.Errorf("DOCUMENTS_CORS_ORIGINS must list origins such as https://login.dev.dimo.org, got %q", o)
+		}
+	}
+	return nil
+}
+
+// isAbsoluteURL reports whether v is an http or https URL with a host.
+func isAbsoluteURL(v string) bool {
+	u, err := url.Parse(v)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }
 
 // isKMSKeyARN reports whether v looks like a KMS key or alias ARN

@@ -24,6 +24,7 @@ import (
 	"github.com/DIMO-Network/din/internal/config"
 	"github.com/DIMO-Network/din/internal/convert"
 	"github.com/DIMO-Network/din/internal/decodestream"
+	"github.com/DIMO-Network/din/internal/documents"
 	"github.com/DIMO-Network/din/internal/fsstore"
 	"github.com/DIMO-Network/din/internal/handler"
 	"github.com/DIMO-Network/din/internal/lake"
@@ -362,6 +363,11 @@ func run(log zerolog.Logger) error {
 		Log:                 log,
 	}
 
+	documentsHandler, err := documentsRoute(ctx, settings, handlers, log)
+	if err != nil {
+		return err
+	}
+
 	connectionSrv, err := server.NewConnectionServer(server.ConnectionConfig{
 		Addr:           settings.ConnectionAddr,
 		TLSCertFile:    settings.TLSCertFile,
@@ -383,6 +389,7 @@ func run(log zerolog.Logger) error {
 		RateLimitRPS:           settings.RateLimitRPS,
 		RateLimitBurst:         settings.RateLimitBurst,
 		Logger:                 log,
+		Documents:              documentsHandler,
 	}, postOnly(handlers.Attestation()))
 	if err != nil {
 		return err
@@ -495,8 +502,29 @@ func run(log zerolog.Logger) error {
 	// open the readiness gate so traffic can be routed to this pod.
 	readyGate.Store(true)
 	log.Info().Str("connection", settings.ConnectionAddr).Str("attestation", settings.AttestationAddr).
-		Str("nats", settings.NATSMode).Msg("din started")
+		Str("nats", settings.NATSMode).Bool("documents", documentsHandler != nil).Msg("din started")
 	return group.Wait()
+}
+
+// documentsRoute builds POST /v2/documents for the attestation listener:
+// v2 documents about did:dimo cars, written under a dauth /exchange token.
+// It is nil, leaving the route off, when DOCUMENTS_TOKEN_JWK_KEY_SET_URL is
+// unset.
+func documentsRoute(ctx context.Context, settings config.Settings, handlers *handler.Handlers, log zerolog.Logger) (http.Handler, error) {
+	if settings.DocumentsJWKSURL == "" {
+		return nil, nil
+	}
+	checker, err := documents.New(ctx, documents.Config{
+		IssuerURL: settings.DocumentsIssuerURL,
+		JWKSURL:   settings.DocumentsJWKSURL,
+		Audience:  settings.DocumentsAudience,
+		PublicURL: settings.DocumentsPublicURL,
+		Logger:    log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return documents.CORS(settings.DocumentsCORSOrigins)(handlers.Documents(checker)), nil
 }
 
 // postOnly rejects non-POST requests, mirroring dis's allowed_verbs: [POST].

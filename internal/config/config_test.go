@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,6 +46,87 @@ func TestValidateMaintenance_StalenessBelowSnapshotKeep(t *testing.T) {
 			err := s.validateMaintenance()
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("validateMaintenance() err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The /v2/documents settings: off without a JWKS URL; with one, dauth's
+// issuer is required, the audience defaults to din and the CORS origins to
+// the dev login and localhost:3000.
+func TestLoadDocuments(t *testing.T) {
+	const (
+		issuer = "https://dauth.dev.dimo.org/exchange"
+		jwks   = "https://dauth.dev.dimo.org/exchange/keys"
+	)
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantErr bool
+		check   func(t *testing.T, s Settings)
+	}{
+		{name: "off by default", check: func(t *testing.T, s Settings) {
+			if s.DocumentsJWKSURL != "" {
+				t.Fatalf("DocumentsJWKSURL = %q, want empty", s.DocumentsJWKSURL)
+			}
+		}},
+		{name: "defaults", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks,
+		}, check: func(t *testing.T, s Settings) {
+			if s.DocumentsIssuerURL != issuer || s.DocumentsJWKSURL != jwks {
+				t.Fatalf("issuer, JWKS = %q, %q", s.DocumentsIssuerURL, s.DocumentsJWKSURL)
+			}
+			if s.DocumentsAudience != "din" {
+				t.Fatalf("audience = %q, want din", s.DocumentsAudience)
+			}
+			want := []string{"https://login.dev.dimo.org", "http://localhost:3000"}
+			if strings.Join(s.DocumentsCORSOrigins, ",") != strings.Join(want, ",") {
+				t.Fatalf("CORS origins = %v, want %v", s.DocumentsCORSOrigins, want)
+			}
+		}},
+		{name: "set", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks,
+			"DOCUMENTS_TOKEN_AUDIENCE": "din-const1", "DOCUMENTS_PUBLIC_URL": "https://din-attest.example",
+			"DOCUMENTS_CORS_ORIGINS": " https://login.dimo.org , ,https://login.dev.dimo.org",
+		}, check: func(t *testing.T, s Settings) {
+			if s.DocumentsAudience != "din-const1" || s.DocumentsPublicURL != "https://din-attest.example" {
+				t.Fatalf("audience, public URL = %q, %q", s.DocumentsAudience, s.DocumentsPublicURL)
+			}
+			if strings.Join(s.DocumentsCORSOrigins, ",") != "https://login.dimo.org,https://login.dev.dimo.org" {
+				t.Fatalf("CORS origins = %v", s.DocumentsCORSOrigins)
+			}
+		}},
+		{name: "JWKS without issuer", env: map[string]string{"DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks}, wantErr: true},
+		{name: "issuer without JWKS", env: map[string]string{"DOCUMENTS_TOKEN_ISSUER_URL": issuer}, wantErr: true},
+		{name: "relative JWKS URL", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": "/exchange/keys",
+		}, wantErr: true},
+		{name: "relative public URL", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks,
+			"DOCUMENTS_PUBLIC_URL": "din-attest.example",
+		}, wantErr: true},
+		{name: "public URL with a path", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks,
+			"DOCUMENTS_PUBLIC_URL": "https://din-attest.example/v2/documents",
+		}, wantErr: true},
+		{name: "wildcard origin", env: map[string]string{
+			"DOCUMENTS_TOKEN_ISSUER_URL": issuer, "DOCUMENTS_TOKEN_JWK_KEY_SET_URL": jwks,
+			"DOCUMENTS_CORS_ORIGINS": "*",
+		}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{"DOCUMENTS_TOKEN_ISSUER_URL", "DOCUMENTS_TOKEN_JWK_KEY_SET_URL",
+				"DOCUMENTS_TOKEN_AUDIENCE", "DOCUMENTS_PUBLIC_URL", "DOCUMENTS_CORS_ORIGINS"} {
+				t.Setenv(k, tc.env[k])
+			}
+			var s Settings
+			err := s.loadDocuments()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadDocuments() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.check != nil {
+				tc.check(t, s)
 			}
 		})
 	}

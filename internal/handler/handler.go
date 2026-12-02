@@ -5,6 +5,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/DIMO-Network/din/internal/admit"
 	"github.com/DIMO-Network/din/internal/attest"
 	"github.com/DIMO-Network/din/internal/convert"
+	"github.com/DIMO-Network/din/internal/documents"
 	"github.com/DIMO-Network/din/internal/fpvalidate"
 	"github.com/DIMO-Network/din/internal/server"
 	"github.com/DIMO-Network/din/internal/stream"
@@ -173,6 +175,55 @@ func (h *Handlers) Attestation() http.Handler {
 	})
 }
 
+// DocumentAuthenticator checks a /v2/documents request's access token and
+// DPoP proof; implemented by *documents.Checker.
+type DocumentAuthenticator interface {
+	Authenticate(r *http.Request) (*documents.Token, error)
+}
+
+// documentAccepted is the answer to a stored document.
+type documentAccepted struct {
+	ID string `json:"id"`
+}
+
+// Documents handles POST /v2/documents: a document a person writes about a
+// did:dimo car they control, under an access token from dauth's /exchange
+// (internal/documents). The event is stored like an attestation, in the
+// lake table dq reads documents from, and answered 202 with its id.
+func (h *Handlers) Documents(auth DocumentAuthenticator) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "OPTIONS, POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		tok, err := auth.Authenticate(r)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, documents.MaxBodyBytes))
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		event, err := documents.Check(tok, body)
+		if err != nil {
+			h.writeError(w, err)
+			return
+		}
+		if err := h.publishOne(r.Context(), event, ""); err != nil {
+			h.writeError(w, err)
+			return
+		}
+		h.Log.Info().Str("subject", event.Subject).Str("type", event.Type).Str("id", event.ID).
+			Str("source", event.Source).Msg("document stored")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(documentAccepted{ID: event.ID})
+	})
+}
+
 // split externalizes an oversized payload and stamps the VoidsID, producing the
 // StoredEvent that will be published.
 func (h *Handlers) split(ctx context.Context, event cloudevent.RawEvent, voidsID string) (cloudevent.StoredEvent, error) {
@@ -207,6 +258,14 @@ func (h *Handlers) writeError(w http.ResponseWriter, err error) {
 		// retryable 503, so the device doesn't re-send the identical oversized
 		// payload forever.
 		http.Error(w, "event exceeds maximum payload size", http.StatusRequestEntityTooLarge)
+	case errors.Is(err, documents.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", `DPoP algs="ES256 RS256"`)
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+	case errors.Is(err, documents.ErrForbidden):
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, documents.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "documents temporarily unavailable", http.StatusServiceUnavailable)
 	case errors.Is(err, admit.ErrForbidden):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, admit.ErrUnavailable):

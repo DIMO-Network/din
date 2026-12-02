@@ -26,6 +26,9 @@ const (
 	// DefaultMaxHeaderBytes caps request header size (the net/http default is
 	// 1 MiB); a tight bound blunts header-flood attacks on the ingest listeners.
 	DefaultMaxHeaderBytes = 64 << 10 // 64 KiB
+	// DocumentsPath is where the attestation listener takes v2 documents
+	// when AttestationConfig.Documents is set.
+	DocumentsPath = "/v2/documents"
 )
 
 // ConnectionConfig configures the mTLS connection ingest server.
@@ -72,6 +75,12 @@ type AttestationConfig struct {
 	RateLimitBurst int
 	// Logger is used for middleware diagnostics; the zero value is silent.
 	Logger zerolog.Logger
+	// Documents, when set, serves DocumentsPath: v2 documents, which carry a
+	// dauth DPoP-bound token the handler checks itself, so the v1 Bearer JWT
+	// check and body cap do not apply there. It gets rate-limit buckets of
+	// its own, at the same rate. Every other path is the v1 attestation path,
+	// unchanged.
+	Documents http.Handler
 }
 
 // OpsConfig configures the operational HTTP server.
@@ -149,7 +158,8 @@ func NewConnectionServer(cfg ConnectionConfig, handler http.Handler) (*http.Serv
 // signed by a key in cfg.TokenExchangeKeySetURL; the token's
 // ethereum_address claim is injected into the request context and is
 // available to handler via SourceFromContext. The JWKS is fetched at
-// construction time and refreshed in the background.
+// construction time and refreshed in the background. When cfg.Documents is
+// set, DocumentsPath goes to it instead (see AttestationConfig.Documents).
 func NewAttestationServer(cfg AttestationConfig, handler http.Handler) (*http.Server, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = DefaultAttestationAddr
@@ -179,6 +189,10 @@ func NewAttestationServer(cfg AttestationConfig, handler http.Handler) (*http.Se
 
 	h := maxBytesMiddleware(cfg.MaxBodyBytes)(authHandler)
 	h = rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst, remoteIPKey)(h)
+	if cfg.Documents != nil {
+		docs := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst, remoteIPKey)(cfg.Documents)
+		h = routeDocuments(docs, h)
+	}
 	h = recoverMiddleware(cfg.Logger)(h)
 
 	return &http.Server{
@@ -190,6 +204,19 @@ func NewAttestationServer(cfg AttestationConfig, handler http.Handler) (*http.Se
 		IdleTimeout:       DefaultIdleTimeout,
 		MaxHeaderBytes:    DefaultMaxHeaderBytes,
 	}, nil
+}
+
+// routeDocuments sends exactly DocumentsPath to docs and everything else to
+// v1. It is a plain comparison, not a ServeMux, so v1 sees every other
+// request as it did before, with no path cleaning or redirects.
+func routeDocuments(docs, v1 http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == DocumentsPath {
+			docs.ServeHTTP(w, r)
+			return
+		}
+		v1.ServeHTTP(w, r)
+	})
 }
 
 // NewOpsServer builds the operational server exposing /ping, /ready, and

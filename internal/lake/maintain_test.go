@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -341,6 +342,41 @@ func TestMaintainer_MergeOOMBacksOffWithoutFailingCycle(t *testing.T) {
 	require.Error(t, err, "a non-OOM error must fail the cycle")
 	assert.False(t, isOutOfMemory(err))
 	assert.Equal(t, rampBefore, m.mergeRamp, "a non-OOM error must not move the ramp")
+}
+
+// DuckDB 1.5.x's compactor refuses a partition that mixes hive and flat file
+// paths with an INTERNAL error carrying a full C++ stack trace. That failure is
+// deterministic, so every cycle hits it again: the maintainer must explain the
+// cause once per process and carry a one-line error from then on, not the raw
+// INTERNAL text. The rewrite step goes through the same compactor check, so the
+// explanation is shared and still logged only once.
+func TestMaintainer_MixedPartitionPathsExplainedOnce(t *testing.T) {
+	// Not Parallel: mutates the package-level fault hook.
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+
+	var logs bytes.Buffer
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: 72 * time.Hour}, zerolog.New(&logs))
+	raw := errors.New("INTERNAL Error: DuckLakeCompactor: Files have different hive partition path\n\n" +
+		"Stack Trace:\n\n0        _ZN6duckdb9Exception6ToJSONENS_13ExceptionTypeE + 48\n")
+	mergeExecFaultHook = func(int) (int, error) { return 0, raw }
+	defer func() { mergeExecFaultHook = nil }()
+
+	for range 3 {
+		err := m.Cycle(ctx)
+		require.ErrorIs(t, err, ErrMixedPartitionPaths)
+		assert.NotContains(t, err.Error(), "Stack Trace", "the cycle error must be the one-line form")
+	}
+	require.ErrorIs(t, m.explainCompactorErr("rewrite_data_files", raw), ErrMixedPartitionPaths)
+	require.ErrorIs(t, m.explainCompactorErr("merge_adjacent_files", fmt.Errorf("wrapped: %w", raw)), ErrMixedPartitionPaths)
+
+	out := logs.String()
+	assert.Equal(t, 1, strings.Count(out, mixedPartitionPathsExplanation[:60]), "explain once per process:\n%s", out)
+	assert.NotContains(t, out, "Stack Trace", "the raw INTERNAL error must not reach the logs")
+
+	// Any other error passes through untouched.
+	other := errors.New("connection refused")
+	assert.Same(t, other, m.explainCompactorErr("merge_adjacent_files", other))
 }
 
 // The merge ceiling is what bounds a sub-call's working set to the memory budget.

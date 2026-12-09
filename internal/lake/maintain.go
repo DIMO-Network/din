@@ -41,6 +41,9 @@ type Maintainer struct {
 	// memBudgetBytes is DUCKDB_MEMORY_LIMIT parsed to bytes (0 if empty/unparseable),
 	// the input to the derived merge ceiling.
 	memBudgetBytes int64
+	// mixedPathsExplained makes explainCompactorErr log its explanation once per
+	// process; the failure repeats every cycle (see ErrMixedPartitionPaths).
+	mixedPathsExplained sync.Once
 }
 
 // MaintConfig tunes the maintenance cadence. Zero values take defaults.
@@ -438,6 +441,7 @@ func (m *Maintainer) Cycle(ctx context.Context) error {
 		mergeStart := time.Now()
 		if _, mergeErr := m.runBoundedMerge(ctx); mergeErr != nil {
 			maintErrors.WithLabelValues("merge_adjacent_files").Inc()
+			mergeErr = m.explainCompactorErr("merge_adjacent_files", mergeErr)
 			m.log.Error().Err(mergeErr).Str("step", "merge_adjacent_files").Msg("maintenance step failed")
 			recordErr("merge_adjacent_files", mergeErr)
 		}
@@ -519,6 +523,8 @@ func (m *Maintainer) runStepWith(ctx context.Context, step maintStep, exec func(
 	maintStepSeconds.WithLabelValues(step.name).Observe(time.Since(start).Seconds())
 	if err != nil {
 		maintErrors.WithLabelValues(step.name).Inc()
+		// rewrite_data_files runs the same compactor check as the merge.
+		err = m.explainCompactorErr(step.name, err)
 		m.log.Error().Err(err).Str("step", step.name).Msg("maintenance step failed")
 		return n, err
 	}
@@ -566,7 +572,8 @@ func (m *Maintainer) runBoundedMerge(ctx context.Context) (int, error) {
 		// timeout; a wedged sub-call rolls back only its chunk, leaving the earlier
 		// committed sub-calls intact. Retry the transient commit-conflict class but
 		// NOT a graceful OOM — retrying an OOM would just burn the budget hitting the
-		// same wall three times before we can shrink the cap.
+		// same wall three times before we can shrink the cap — nor the deterministic
+		// mixed-path compactor error (ErrMixedPartitionPaths).
 		var n int
 		var err error
 		if mergeExecFaultHook != nil {
@@ -580,7 +587,7 @@ func (m *Maintainer) runBoundedMerge(ctx context.Context) (int, error) {
 				var e error
 				n, e = m.execCount(stepCtx, query)
 				return e
-			}, func(e error) bool { return !isOutOfMemory(e) })
+			}, func(e error) bool { return !isOutOfMemory(e) && !isMixedPartitionPaths(e) })
 			cancel()
 		}
 		if err != nil {
@@ -809,6 +816,47 @@ func (m *Maintainer) expireSQL(ctx context.Context) (string, error) {
 	// and matches the floor-binding branch above.
 	return fmt.Sprintf(
 		"CALL ducklake_expire_snapshots('lake', older_than => to_timestamp(%f))", cutoff), nil
+}
+
+// mixedPartitionPathsMsg is the text of the INTERNAL error DuckDB 1.5.x's DuckLake
+// compactor raises (merge_adjacent_files and rewrite_data_files alike) when the
+// files it would combine sit under different directories in one partition.
+const mixedPartitionPathsMsg = "Files have different hive partition path"
+
+// ErrMixedPartitionPaths is the one-line error a merge or rewrite step reports in
+// place of DuckDB's raw INTERNAL error and its C++ stack trace.
+var ErrMixedPartitionPaths = errors.New("DuckLakeCompactor: " + mixedPartitionPathsMsg +
+	" (a partition mixes hive and flat file paths; DuckDB 1.5.x cannot compact it)")
+
+// mixedPartitionPathsExplanation is logged once per process on the first such failure.
+const mixedPartitionPathsExplanation = "DuckLake compaction is blocked on DuckDB 1.5.x: a partition " +
+	"holds data files under both hive (key=value/) and flat paths, and the 1.5.x compactor refuses " +
+	"to merge or rewrite them (DuckLakeCompactor: Files have different hive partition path). " +
+	"On an encrypted catalog 1.5.x writes inserts to flat paths but always flushes inlined rows to " +
+	"hive paths. din pins hive_file_pattern=true on encrypted catalogs at boot so new files share " +
+	"one layout, so this means files written before that, or by a writer that overrode the option. " +
+	"The step fails every cycle until DuckDB 2.0+, whose compactor handles mixed partitions. " +
+	"Reads and writes are unaffected."
+
+// isMixedPartitionPaths reports whether err is DuckDB 1.5.x's mixed-path compactor
+// error. Matched on message text, like isOutOfMemory.
+func isMixedPartitionPaths(err error) bool {
+	return err != nil && strings.Contains(err.Error(), mixedPartitionPathsMsg)
+}
+
+// explainCompactorErr swaps the mixed-path compactor error for
+// ErrMixedPartitionPaths, logging the explanation the first time this process
+// sees it. The failure is deterministic and repeats every cycle, so the cause is
+// explained once and later cycles carry the one-line error. Any other error is
+// returned unchanged.
+func (m *Maintainer) explainCompactorErr(step string, err error) error {
+	if !isMixedPartitionPaths(err) {
+		return err
+	}
+	m.mixedPathsExplained.Do(func() {
+		m.log.Error().Str("step", step).Msg(mixedPartitionPathsExplanation)
+	})
+	return ErrMixedPartitionPaths
 }
 
 // isOutOfMemory reports whether err is a graceful DuckDB out-of-memory error —

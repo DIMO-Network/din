@@ -107,7 +107,7 @@ Scaling out is the same binary with a PostgreSQL `DUCKLAKE_CATALOG_DSN`, an S3 `
 | `LAKE_MAINTENANCE_ENABLED` | no | default false; one maintenance process per catalog |
 | `LAKE_MAINTENANCE_INTERVAL` / `LAKE_SNAPSHOT_RETENTION` | no | defaults 15m / 72h; retention must exceed consumer lag |
 | `LAKE_CONSUMER_STALENESS` | no | default 1h; a consumer quiet this long is dropped from the expiry floor |
-| `LAKE_ENCRYPTION_ENABLED` | no | default false; DuckLake `ENCRYPTED` (per-file keys in the catalog, so read [docs/catalog-backup-restore.md](docs/catalog-backup-restore.md) first). Fixed at catalog creation. din also pins `hive_file_pattern=true` so DuckDB 1.5.x can compact the catalog; object keys then show partition values (type, date) |
+| `LAKE_ENCRYPTION_ENABLED` | no | default false; DuckLake `ENCRYPTED` (per-file keys in the catalog, so read [docs/catalog-backup-restore.md](docs/catalog-backup-restore.md) first). Fixed at catalog creation. din also pins `hive_file_pattern=true` so DuckDB 1.5.x can compact the catalog; object keys then show partition values (event type and date for din's tables, `subject_bucket` and date for dq's). A catalog that already mixes path styles still fails merge on 1.5.x: din logs one explanation and the maintainer restarts after 4 failed cycles |
 | `DUCKDB_MEMORY_LIMIT` / `DUCKDB_THREADS` / `LAKE_TARGET_FILE_SIZE` | no | DuckDB/DuckLake tuning (e.g. `1GB`, `4`, `512MB`) |
 | `LAKE_COMPRESSION` | no | parquet codec: `snappy` (default — fastest write) \| `zstd` (~1.6× smaller, ~30% slower) \| `lz4` \| `uncompressed` |
 | `LAKE_ROW_GROUP_SIZE` | no | rows per parquet row group, default `16384`; bounds what a by-id read fetches (parquet reads whole row groups). `0` keeps DuckDB's 122,880 |

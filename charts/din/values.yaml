@@ -90,6 +90,12 @@ env:
   # catalog access. The Postgres catalog is the trust root once this is on — its
   # backup is now data-critical (lose the keys, lose the data). Set before the
   # first write; treat as fixed for a catalog's lifetime.
+  # With it on, din pins DuckLake's hive_file_pattern=true for the whole catalog
+  # at boot. DuckDB 1.5.x otherwise writes encrypted inserts to flat paths and
+  # inline flushes to hive paths, and its compactor then fails every cycle
+  # ("Files have different hive partition path"). So object keys carry partition
+  # values (raw_events' type and date, dq's subject_bucket and date); file
+  # contents stay encrypted.
   # DISABLED BY DEFAULT: enabling is an explicit opt-in, gated on verified
   # Postgres catalog PITR backups (catalog loss = lake loss once on) and the
   # blob key secret existing in secretsmanager. Flip here + in dq together.

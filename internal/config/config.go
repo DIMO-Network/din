@@ -122,6 +122,15 @@ type Settings struct {
 	// the catalog, so a leaked DataPath bucket is useless ciphertext without
 	// catalog access. The catalog is the trust root once this is on. Decided at
 	// creation; treat as immutable for a given catalog.
+	//
+	// With it on, din also pins the catalog-global DuckLake option
+	// hive_file_pattern=true at every boot. DuckDB 1.5.x needs it: otherwise it
+	// writes encrypted inserts to flat paths but flushes inlined rows to hive
+	// paths, and its compactor fails every maintenance cycle on the mixed
+	// partitions ("Files have different hive partition path"). The cost: object
+	// keys carry the partition values (raw_events' type and date, dq's
+	// subject_bucket and date), as 1.5.x's flush and 2.0's merge already did.
+	// File contents stay encrypted. See lake.Config.Encrypted.
 	LakeEncryptionEnabled bool // LAKE_ENCRYPTION_ENABLED
 
 	// Lake maintenance (compaction, snapshot expiry, file cleanup).

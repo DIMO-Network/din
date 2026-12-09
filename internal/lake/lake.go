@@ -49,7 +49,9 @@ type Config struct {
 	// Encrypted adds the ENCRYPTED flag to the DuckLake ATTACH: every data file is
 	// written with Parquet AES-GCM encryption, its per-file key stored in the
 	// catalog. Sticky to the catalog once created — see the operational notes on
-	// config.Settings.LakeEncryptionEnabled.
+	// config.Settings.LakeEncryptionEnabled. It also pins the catalog-global
+	// hive_file_pattern=true option, without which DuckDB 1.5.x cannot compact an
+	// encrypted catalog (see tryAssertOptions).
 	Encrypted bool
 
 	// MemoryLimit caps DuckDB memory (e.g. "1GB"); empty uses the
@@ -347,6 +349,21 @@ func (l *Lake) tryAssertOptions(ctx context.Context, cfg Config) error {
 	// reads concentrate on recent data, which is written under the new value first.
 	if cfg.RowGroupSize > 0 {
 		opts = append(opts, option{name: "parquet_row_group_size", valueSQL: strconv.Itoa(cfg.RowGroupSize), table: RawTable})
+	}
+	if cfg.Encrypted {
+		// One path style for every writer, so DuckDB 1.5.x can compact an encrypted
+		// catalog. With ENCRYPTED, 1.5.x writes INSERTs to flat paths by default
+		// (DuckLake keeps partition values out of object keys when encrypting), but
+		// ducklake_flush_inlined_data ignores the option and always writes hive
+		// paths. A partition holding both then fails ducklake_merge_adjacent_files
+		// and ducklake_rewrite_data_files with "DuckLakeCompactor: Files have
+		// different hive partition path", every cycle. hive_file_pattern=true moves
+		// inserts onto the flush's hive layout. Catalog-global, not raw_events-only:
+		// the maintainer compacts dq's tables too, and dq's DuckDB 2.0 writers honor
+		// the same option. Set before the process writes anything, and re-asserted
+		// on every boot like the rest. Encrypted catalogs only: unencrypted ones
+		// already default to hive paths, so prod's catalog gets no new option.
+		opts = append(opts, option{name: "hive_file_pattern", valueSQL: "true"})
 	}
 	for _, o := range opts {
 		q := fmt.Sprintf("CALL lake.set_option(%s, %s)", sqlString(o.name), o.valueSQL)

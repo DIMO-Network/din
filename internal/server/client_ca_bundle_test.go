@@ -1,15 +1,11 @@
 package server
 
 import (
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -22,14 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestCAWithCurve is newTestCA on a chosen curve, standing in for a second
-// classical root.
-func newTestCAWithCurve(t *testing.T, commonName string, curve elliptic.Curve) *testCA {
+// mldsaCA is a throwaway ML-DSA-65 certificate authority.
+type mldsaCA struct {
+	cert *x509.Certificate
+	key  *mldsa.PrivateKey
+	pem  []byte
+}
+
+func newMLDSACA(t *testing.T, commonName string) *mldsaCA {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(2),
+		SerialNumber:          big.NewInt(3),
 		Subject:               pkix.Name{CommonName: commonName},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
@@ -37,78 +38,39 @@ func newTestCAWithCurve(t *testing.T, commonName string, curve elliptic.Curve) *
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.PublicKey(), key)
 	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
-	return &testCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+	return &mldsaCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
 }
 
-// mldsa65RootPEM hand-assembles a self-signed ML-DSA-65 root (RFC 9881),
-// because Go 1.27's crypto/x509 cannot create or verify ML-DSA certificates.
-func mldsa65RootPEM(t *testing.T) []byte {
+// issueClient creates an ML-DSA-65 client leaf signed by the CA.
+func (ca *mldsaCA) issueClient(t *testing.T, commonName string) tls.Certificate {
 	t.Helper()
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
-
-	oid := asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18} // id-ml-dsa-65
-	algID := pkix.AlgorithmIdentifier{Algorithm: oid}
-	name := pkix.Name{CommonName: "din test ML-DSA-65 root"}.ToRDNSequence()
-
-	basicConstraints, err := asn1.Marshal(struct{ CA bool }{true})
-	require.NoError(t, err)
-
-	type spki struct {
-		Algorithm pkix.AlgorithmIdentifier
-		PublicKey asn1.BitString
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	type tbs struct {
-		Version      int `asn1:"explicit,tag:0"`
-		SerialNumber *big.Int
-		SigAlg       pkix.AlgorithmIdentifier
-		Issuer       pkix.RDNSequence
-		Validity     struct{ NotBefore, NotAfter time.Time }
-		Subject      pkix.RDNSequence
-		PublicKey    spki
-		Extensions   []pkix.Extension `asn1:"explicit,tag:3"`
-	}
-	body := tbs{
-		Version:      2,
-		SerialNumber: big.NewInt(3),
-		SigAlg:       algID,
-		Issuer:       name,
-		Subject:      name,
-		PublicKey: spki{
-			Algorithm: algID,
-			PublicKey: asn1.BitString{Bytes: key.PublicKey().Bytes(), BitLength: 8 * len(key.PublicKey().Bytes())},
-		},
-		Extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 19}, Critical: true, Value: basicConstraints}},
-	}
-	body.Validity.NotBefore = time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
-	body.Validity.NotAfter = time.Now().Add(time.Hour).UTC().Truncate(time.Second)
-	tbsDER, err := asn1.Marshal(body)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.PublicKey(), ca.key)
 	require.NoError(t, err)
-
-	sig, err := key.Sign(rand.Reader, tbsDER, crypto.Hash(0))
+	leaf, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
-	certDER, err := asn1.Marshal(struct {
-		TBS       asn1.RawValue
-		SigAlg    pkix.AlgorithmIdentifier
-		Signature asn1.BitString
-	}{asn1.RawValue{FullBytes: tbsDER}, algID, asn1.BitString{Bytes: sig, BitLength: 8 * len(sig)}})
-	require.NoError(t, err)
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
 }
 
 func TestClientCAsBundleAcceptsBothRoots(t *testing.T) {
 	dir := t.TempDir()
 	rootA := newTestCA(t, "root A (P-256)")
-	rootB := newTestCAWithCurve(t, "root B (P-384)", elliptic.P384())
-	mldsaRoot := mldsa65RootPEM(t)
+	mldsaRoot := newMLDSACA(t, "root C (ML-DSA-65)")
 
-	// The mandatory second root is ML-DSA-65; the P-384 root additionally
-	// proves a second root that Go can verify end to end.
-	bundle := append(append(append([]byte{}, rootA.pem...), mldsaRoot...), rootB.pem...)
+	bundle := append(append([]byte{}, rootA.pem...), mldsaRoot.pem...)
 	bundleFile := filepath.Join(dir, "bundle.crt")
 	require.NoError(t, os.WriteFile(bundleFile, bundle, 0o600))
 
@@ -133,11 +95,6 @@ func TestClientCAsBundleAcceptsBothRoots(t *testing.T) {
 		require.NoError(t, post(&leaf))
 	})
 
-	t.Run("leaf from the second classical root connects", func(t *testing.T) {
-		leaf := rootB.issue(t, testConnectionLicense, false)
-		require.NoError(t, post(&leaf))
-	})
-
 	t.Run("leaf from an unrelated root is refused", func(t *testing.T) {
 		rogue := newTestCA(t, "rogue CA")
 		leaf := rogue.issue(t, testConnectionLicense, false)
@@ -145,16 +102,9 @@ func TestClientCAsBundleAcceptsBothRoots(t *testing.T) {
 	})
 
 	t.Run("ML-DSA-65 leaf from the ML-DSA root connects", func(t *testing.T) {
-		t.Skip("go.dev/issue/82536: Go 1.27 crypto/x509 and crypto/tls have no ML-DSA support " +
-			"(x509.CreateCertificate rejects the key, ParseCertificate reports UnknownSignatureAlgorithm, " +
-			"tls.Certificate cannot sign with it), so an ML-DSA leaf cannot be built or verified")
+		leaf := mldsaRoot.issueClient(t, testConnectionLicense)
+		require.NoError(t, post(&leaf))
 	})
-}
-
-func TestClientCAsBundleParsesMLDSARoot(t *testing.T) {
-	t.Parallel()
-	pool := x509.NewCertPool()
-	require.True(t, pool.AppendCertsFromPEM(mldsa65RootPEM(t)), "a bundle holding an ML-DSA root must load")
 }
 
 func TestNewConnectionServer_BadClientCAFile(t *testing.T) {

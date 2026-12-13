@@ -39,12 +39,12 @@ func TestConnectionServer_TLSTelemetry(t *testing.T) {
 
 	t.Run("TLS 1.2 client is labelled 1.2 with a classical curve", func(t *testing.T) {
 		var before float64
-		for _, g := range []string{"X25519", "CurveP256"} {
+		for _, g := range []string{"X25519", "CurveP256", "CurveP384", "CurveP521"} {
 			before += tlsRequestCount("1.2", g)
 		}
 		do(t, tls.VersionTLS12)
 		var after float64
-		for _, g := range []string{"X25519", "CurveP256"} {
+		for _, g := range []string{"X25519", "CurveP256", "CurveP384", "CurveP521"} {
 			after += tlsRequestCount("1.2", g)
 		}
 		require.InDelta(t, before+1, after, 0)

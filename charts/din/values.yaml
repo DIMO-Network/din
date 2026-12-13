@@ -163,22 +163,28 @@ readinessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
   successThreshold: 1
-ingress:
+# Public entry on the shared Gateway (templates/tlsroute.yaml).
+route:
   enabled: true
-  className: nginx-direct
-  annotations:
-    nginx.ingress.kubernetes.io/limit-rps: '50'
-  hosts:
-    - host: din.dev.dimo.zone
-      paths:
-        - path: /
-          pathType: ImplementationSpecific
-          backend:
-            service:
-              suffix: ''
-              port:
-                number: 443
-  tls: []
+  hostnames:
+  - din.dev.dimo.zone
+  dns:
+    proxied: false
+  sectionName: tls-din-dev-dimo-zone
+
+# Second public entry (attestRoute) on the shared Gateway (templates/httproute-attest.yaml).
+attestRoute:
+  enabled: true
+  hostnames:
+  - attest.dev.dimo.zone
+  paths:
+  - path: /
+    type: PathPrefix
+  cors:
+    allowOrigins:
+    - '*'
+    allowCredentials: false
+  serviceName: din-dev-attest
 certificate:
   commonName: din.dev.dimo.zone
   issuer: cas-dev-dimo-ca-issuer

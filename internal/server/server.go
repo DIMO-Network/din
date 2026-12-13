@@ -132,6 +132,7 @@ func NewConnectionServer(cfg ConnectionConfig, handler http.Handler) (*http.Serv
 	}
 
 	h := certSourceHandler(handler)
+	h = tlsTelemetryHandler(h)
 	h = maxBytesMiddleware(cfg.MaxBodyBytes)(h)
 	h = rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst, certSourceKey)(h)
 	h = recoverMiddleware(cfg.Logger)(h)

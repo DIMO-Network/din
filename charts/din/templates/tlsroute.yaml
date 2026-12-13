@@ -1,16 +1,14 @@
 {{- /*
 Passthrough entry (the app terminates TLS itself): a TLSRoute bound to this host's own listener on ingress/public.
 Values (route:): enabled, hostnames, sectionName (required: tls-<host with dots as dashes>), port (default
-service.ports.https.port, then 443), serviceName override, dns {proxied: false, ttl}.
+service.ports.https.port, then 443), serviceName override, dns {ttl}. Always DNS-only (never Cloudflare-proxied):
+Cloudflare would end TLS, so the app's own certificate and client-cert check would never see the connection.
 */ -}}
 {{- with .Values.route }}
 {{- if .enabled }}
 {{- $chart := $.Chart.Name }}
-{{- $annotations := dict }}
+{{- $annotations := dict "external-dns.alpha.kubernetes.io/cloudflare-proxied" "false" }}
 {{- with .dns }}
-{{- if and (hasKey . "proxied") (not .proxied) }}
-{{- $_ := set $annotations "external-dns.alpha.kubernetes.io/cloudflare-proxied" "false" }}
-{{- end }}
 {{- with .ttl }}
 {{- $_ := set $annotations "external-dns.alpha.kubernetes.io/ttl" (toString .) }}
 {{- end }}

@@ -112,18 +112,58 @@ func TestNewConnectionServer_BadClientCAFile(t *testing.T) {
 	_, cfg := connectionTestSetup(t)
 	dir := t.TempDir()
 
-	for name, content := range map[string]string{
-		"empty":    "",
-		"garbage":  "not a certificate\n",
-		"key only": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+	for name, c := range map[string]struct{ content, wantErr string }{
+		"empty":    {"", "no client CA certificates found"},
+		"garbage":  {"not a certificate\n", "no client CA certificates found"},
+		"key only": {"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "not a CERTIFICATE"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := filepath.Join(dir, name+".crt")
-			require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+			require.NoError(t, os.WriteFile(f, []byte(c.content), 0o600))
 			bad := cfg
 			bad.ClientCAFiles = []string{f}
 			_, err := NewConnectionServer(bad, http.NotFoundHandler())
-			require.ErrorContains(t, err, "no client CA certificates found")
+			require.ErrorContains(t, err, c.wantErr)
+			require.ErrorContains(t, err, f)
 		})
 	}
+}
+
+// A bundle with one good root and one corrupt block must fail at startup. AppendCertsFromPEM (and
+// pem.Decode itself) silently skip a corrupt block, so a typo in the ML-DSA root appended next to
+// the P-256 root would otherwise start fine and refuse every ML-DSA device.
+func TestNewConnectionServer_CorruptCertInBundle(t *testing.T) {
+	t.Parallel()
+	ca, cfg := connectionTestSetup(t)
+	second := newMLDSACA(t, "root C (ML-DSA-65)")
+	body := strings.TrimSuffix(strings.TrimPrefix(string(second.pem), "-----BEGIN CERTIFICATE-----\n"), "-----END CERTIFICATE-----\n")
+	dir := t.TempDir()
+
+	for name, corrupt := range map[string]string{
+		"DER is not a certificate": "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n",
+		"bad base64":               "-----BEGIN CERTIFICATE-----\n!!!" + body[3:] + "-----END CERTIFICATE-----\n",
+		"typo in BEGIN line":       "-----BEGIN CERTIFICATE----\n" + body + "-----END CERTIFICATE-----\n",
+		"missing END line":         "-----BEGIN CERTIFICATE-----\n" + body,
+		"truncated body":           "-----BEGIN CERTIFICATE-----\n" + body[:len(body)/2] + "\n-----END CERTIFICATE-----\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".crt")
+			bundle := append(append([]byte{}, ca.pem...), corrupt...)
+			require.NoError(t, os.WriteFile(f, bundle, 0o600))
+			bad := cfg
+			bad.ClientCAFiles = []string{f}
+			_, err := NewConnectionServer(bad, http.NotFoundHandler())
+			require.Error(t, err)
+			require.ErrorContains(t, err, f)
+		})
+	}
+
+	t.Run("both roots intact still loads", func(t *testing.T) {
+		f := filepath.Join(dir, "good.crt")
+		require.NoError(t, os.WriteFile(f, append(append([]byte{}, ca.pem...), second.pem...), 0o600))
+		good := cfg
+		good.ClientCAFiles = []string{f}
+		_, err := NewConnectionServer(good, http.NotFoundHandler())
+		require.NoError(t, err)
+	})
 }

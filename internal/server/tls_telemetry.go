@@ -11,11 +11,13 @@ import (
 // tlsRequests counts requests on the mTLS connection port by negotiated TLS
 // version and key-exchange group. It measures what devices and oracles really
 // negotiate, so the post-quantum program can decide about TLS 1.2 with data.
-// Cardinality is bounded: version is one of 1.2, 1.3, other; group is one of
-// the key-exchange groups in knownGroups, "other", or "none".
+// Requests the rate limiter rejects (429) are not counted. Cardinality is
+// bounded: version is one of 1.2, 1.3, other; group is one of the
+// key-exchange groups in knownGroups, "other", or "none" (no group recorded,
+// as on a resumed TLS 1.2 session, where CurveID is 0).
 var tlsRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "din_tls_requests_total",
-	Help: "Requests on the connection port by negotiated TLS version and key-exchange group.",
+	Help: "Requests on the connection port that pass the rate limiter, by negotiated TLS version and key-exchange group. Group none means no group was recorded, as on a resumed TLS 1.2 session (CurveID 0).",
 }, []string{"version", "group"})
 
 // knownGroups are the groups Go can negotiate; anything else is labelled "other".
@@ -53,7 +55,8 @@ func tlsGroupLabel(cs *tls.ConnectionState) string {
 	return cs.CurveID.String()
 }
 
-// tlsTelemetryHandler counts every request by TLS version and group.
+// tlsTelemetryHandler counts each request it sees by TLS version and group. It
+// sits inside the rate limiter, so rejected (429) requests are not counted.
 func tlsTelemetryHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		version := "other"

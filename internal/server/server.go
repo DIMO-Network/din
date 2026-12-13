@@ -255,7 +255,7 @@ func NewOpsServer(cfg OpsConfig) *http.Server {
 
 // loadClientCAs builds the client CA pool. Every PEM block in every file must
 // be a CERTIFICATE that parses: AppendCertsFromPEM, and pem.Decode itself,
-// silently skip a corrupt block, so a typo in a second root (the ML-DSA root
+// silently skip a corrupt block (a damaged BEGIN or END marker included), so a typo in a second root (the ML-DSA root
 // appended next to the P-256 one) would otherwise start cleanly and refuse
 // every device chained to it.
 func loadClientCAs(files []string) (*x509.CertPool, error) {
@@ -265,7 +265,8 @@ func loadClientCAs(files []string) (*x509.CertPool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading client CA file %s: %w", caFile, err)
 		}
-		begins := bytes.Count(pemBytes, []byte("-----BEGIN"))
+		begins := bytes.Count(pemBytes, []byte("-----BEGIN "))
+		ends := bytes.Count(pemBytes, []byte("-----END "))
 		n := 0
 		for rest := pemBytes; ; {
 			var block *pem.Block
@@ -286,8 +287,8 @@ func loadClientCAs(files []string) (*x509.CertPool, error) {
 		if n == 0 {
 			return nil, fmt.Errorf("no client CA certificates found in %s", caFile)
 		}
-		if n != begins {
-			return nil, fmt.Errorf("client CA file %s: %d BEGIN markers but only %d PEM blocks decode; a block is corrupt", caFile, begins, n)
+		if n != begins || n != ends {
+			return nil, fmt.Errorf("client CA file %s: %d BEGIN markers, %d END markers and %d decoded PEM blocks must all match; a block is corrupt", caFile, begins, ends, n)
 		}
 	}
 	return pool, nil

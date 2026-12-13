@@ -143,6 +143,9 @@ func TestNewConnectionServer_CorruptCertInBundle(t *testing.T) {
 		"DER is not a certificate": "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n",
 		"bad base64":               "-----BEGIN CERTIFICATE-----\n!!!" + body[3:] + "-----END CERTIFICATE-----\n",
 		"typo in BEGIN line":       "-----BEGIN CERTIFICATE----\n" + body + "-----END CERTIFICATE-----\n",
+		"4-dash BEGIN marker":      "----BEGIN CERTIFICATE-----\n" + body + "-----END CERTIFICATE-----\n",
+		"deleted BEGIN line":       body + "-----END CERTIFICATE-----\n",
+		"lowercase BEGIN marker":   "-----Begin CERTIFICATE-----\n" + body + "-----END CERTIFICATE-----\n",
 		"missing END line":         "-----BEGIN CERTIFICATE-----\n" + body,
 		"truncated body":           "-----BEGIN CERTIFICATE-----\n" + body[:len(body)/2] + "\n-----END CERTIFICATE-----\n",
 	} {

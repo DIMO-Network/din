@@ -1,0 +1,40 @@
+{{- /*
+Passthrough entry (the app terminates TLS itself): a TLSRoute bound to this host's own listener on ingress/public.
+Values (route:): enabled, hostnames, sectionName (required: tls-<host with dots as dashes>), port (default
+service.ports.https.port, then 443), serviceName override, dns {proxied: false, ttl}.
+*/ -}}
+{{- with .Values.route }}
+{{- if .enabled }}
+{{- $chart := $.Chart.Name }}
+{{- $annotations := dict }}
+{{- with .dns }}
+{{- if and (hasKey . "proxied") (not .proxied) }}
+{{- $_ := set $annotations "external-dns.alpha.kubernetes.io/cloudflare-proxied" "false" }}
+{{- end }}
+{{- with .ttl }}
+{{- $_ := set $annotations "external-dns.alpha.kubernetes.io/ttl" (toString .) }}
+{{- end }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: {{ include (printf "%s.fullname" $chart) $ }}
+  labels:
+    {{- include (printf "%s.labels" $chart) $ | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    - name: public
+      namespace: ingress
+      sectionName: {{ required "route.sectionName is required for a TLSRoute (tls-<host-dashed>)" .sectionName }}
+  hostnames:
+    {{- toYaml .hostnames | nindent 4 }}
+  rules:
+    - backendRefs:
+        - name: {{ .serviceName | default (include (printf "%s.fullname" $chart) $) }}
+          port: {{ .port | default (dig "ports" "https" "port" 443 ($.Values.service | default dict)) }}
+{{- end }}
+{{- end }}

@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -173,40 +174,92 @@ func TestRewriteTables_ReclaimsDeletes(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, deleteFiles(t, l), "delete must leave a merge-on-read delete file")
 
-	require.NoError(t, l.RewriteTables(ctx, []string{"nope", "raw_events"}))
+	replaced, err := l.RewriteTables(ctx, []string{"nope", "raw_events"})
+	require.NoError(t, err)
+	assert.NotEmpty(t, replaced)
 	assert.Zero(t, deleteFiles(t, l))
 	assert.Equal(t, []string{"s-1"}, subjectIDs(t, l, eraseS))
 }
 
-func TestFilesReleasedSince(t *testing.T) {
+func TestFilesReleased(t *testing.T) {
 	t.Parallel()
 	l, _ := openTestLake(t)
 	ctx := context.Background()
 
-	// Pin the catalog column FilesReleasedSince reads.
+	// Pin the scheduled-files catalog column.
 	var col string
 	require.NoError(t, l.DB().QueryRowContext(ctx,
 		`SELECT column_name FROM (DESCRIBE SELECT * FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion)
-		 WHERE column_name = 'schedule_start'`).Scan(&col))
-	assert.Equal(t, "schedule_start", col)
+		 WHERE column_name = 'path'`).Scan(&col))
+
+	released, err := l.FilesReleased(ctx, nil)
+	require.NoError(t, err)
+	assert.True(t, released, "no paths: nothing to wait for")
 
 	seedErase(t, l)
 	seedMoreSubjectRows(t, l)
 	from := eraseT
-	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
 	require.NoError(t, err)
-	time.Sleep(20 * time.Millisecond)
-	t0 := time.Now()
-	time.Sleep(20 * time.Millisecond)
-	require.NoError(t, l.RewriteTables(ctx, []string{"raw_events"}))
-
-	got, err := l.FilesReleasedSince(ctx, t0)
+	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
 	require.NoError(t, err)
-	assert.False(t, got, "old snapshots and scheduled files still exist right after the rewrite")
+	require.NotEmpty(t, replaced)
+	for _, p := range replaced {
+		_, err := os.Stat(p)
+		require.NoError(t, err, "pre-rewrite file still on disk right after the rewrite")
+	}
 
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.False(t, released, "rewrite alone releases nothing")
+
+	// Expire without cleanup: files are scheduled, not deleted.
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: time.Hour}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.False(t, released, "expired but not yet cleaned up")
+
+	m = NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.True(t, released)
+	for _, p := range replaced {
+		_, err := os.Stat(p)
+		assert.True(t, os.IsNotExist(err), "erased bytes still on disk: %s", p)
+	}
+}
+
+func TestDeletedInlinedRows(t *testing.T) {
+	t.Parallel()
+	l, dataPath := openTestLake(t)
+	ctx := context.Background()
+	writeErase(t, l,
+		testEvent("i1", "dimo.status", eraseS, eraseT.Add(time.Hour)),
+		testEvent("i2", "dimo.status", eraseR, eraseT.Add(time.Hour)),
+	)
+	require.Zero(t, countParquetFiles(t, dataPath), "tiny bundle must inline")
+
+	n, err := l.DeletedInlinedRows(ctx, eraseS)
+	require.NoError(t, err)
+	assert.Zero(t, n, "nothing deleted yet")
+
+	from := eraseT
+	_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	n, err = l.DeletedInlinedRows(ctx, eraseS)
+	require.NoError(t, err)
+	assert.Positive(t, n, "deleted inlined row stays in the catalog")
+	n, err = l.DeletedInlinedRows(ctx, eraseR)
+	require.NoError(t, err)
+	assert.Zero(t, n, "other subject's rows are not counted")
+
+	_, err = l.RewriteTables(ctx, EraseTables)
+	require.NoError(t, err)
 	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
 	require.NoError(t, m.Cycle(ctx))
-	got, err = l.FilesReleasedSince(ctx, t0)
+	n, err = l.DeletedInlinedRows(ctx, eraseS)
 	require.NoError(t, err)
-	assert.True(t, got)
+	assert.Zero(t, n)
 }

@@ -933,7 +933,12 @@ func (m *Maintainer) execCount(ctx context.Context, q string) (int, error) {
 // workaround shape; a no-op rewrite succeeds either way, which is why the bug
 // only bites once there are delete-heavy files to reclaim.
 func (m *Maintainer) execCountTxn(ctx context.Context, q string) (int, error) {
-	tx, err := m.lake.db.BeginTx(ctx, nil)
+	return m.lake.execCountTxn(ctx, q)
+}
+
+// execCountTxn is the Lake-level form shared by the maintainer and erasure.
+func (l *Lake) execCountTxn(ctx context.Context, q string) (int, error) {
+	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}

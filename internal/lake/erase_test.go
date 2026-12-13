@@ -1,0 +1,212 @@
+package lake
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/DIMO-Network/cloudevent"
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	eraseS = "did:dimo:erase:s"
+	eraseR = "did:dimo:erase:r"
+)
+
+var eraseT = time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
+
+func writeErase(t *testing.T, l *Lake, evs ...cloudevent.StoredEvent) {
+	t.Helper()
+	w, err := l.NewWriter(context.Background(), RawTable)
+	require.NoError(t, err)
+	defer w.Close() //nolint:errcheck
+	require.NoError(t, w.WriteBundle(context.Background(), evs))
+}
+
+func keyed(e cloudevent.StoredEvent, key string) cloudevent.StoredEvent {
+	e.DataIndexKey = key
+	return e
+}
+
+// seedErase writes S at T-1h, T, T+1h and R at T+1h, padded so the bundle is
+// file-backed rather than inlined.
+func seedErase(t *testing.T, l *Lake) {
+	t.Helper()
+	evs := []cloudevent.StoredEvent{
+		testEvent("s-1", "dimo.status", eraseS, eraseT.Add(-time.Hour)),
+		testEvent("s0", "dimo.status", eraseS, eraseT),
+		testEvent("s+1", "dimo.status", eraseS, eraseT.Add(time.Hour)),
+		testEvent("r+1", "dimo.status", eraseR, eraseT.Add(time.Hour)),
+	}
+	for i := range 300 {
+		evs = append(evs, testEvent(fmt.Sprintf("pad%d", i), "dimo.status", "did:dimo:pad", eraseT))
+	}
+	writeErase(t, l, evs...)
+}
+
+func subjectIDs(t *testing.T, l *Lake, subject string) []string {
+	t.Helper()
+	rows, err := l.DB().QueryContext(context.Background(),
+		`SELECT id FROM lake.raw_events WHERE subject = ? ORDER BY "time"`, subject)
+	require.NoError(t, err)
+	defer rows.Close() //nolint:errcheck
+	var out []string
+	for rows.Next() {
+		var id string
+		require.NoError(t, rows.Scan(&id))
+		out = append(out, id)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+func TestEraseRows_FromBound(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+	seedErase(t, l)
+	from := eraseT
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, n)
+	assert.Equal(t, []string{"s-1"}, subjectIDs(t, l, eraseS))
+	assert.Equal(t, []string{"r+1"}, subjectIDs(t, l, eraseR))
+}
+
+func TestEraseRows_NilFromDeletesAll(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	seedErase(t, l)
+	n, err := l.DeleteSubjectRows(context.Background(), eraseS, nil)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, n)
+	assert.Empty(t, subjectIDs(t, l, eraseS))
+	assert.Equal(t, []string{"r+1"}, subjectIDs(t, l, eraseR))
+}
+
+func TestEraseBlobKeys(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	writeErase(t, l,
+		keyed(testEvent("a", "dimo.status", eraseS, eraseT.Add(time.Hour)), "k1"),
+		keyed(testEvent("b", "dimo.status", eraseS, eraseT.Add(-time.Hour)), "k2"),
+		testEvent("c", "dimo.status", eraseS, eraseT.Add(2*time.Hour)),
+		keyed(testEvent("d", "dimo.status", eraseR, eraseT.Add(time.Hour)), "k3"),
+	)
+	from := eraseT
+	got, err := l.EraseBlobKeys(context.Background(), eraseS, &from)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"k1"}, got)
+	all, err := l.EraseBlobKeys(context.Background(), eraseS, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"k1", "k2"}, all)
+}
+
+func TestEraseRows_RecountsBeforeDone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	from := eraseT
+
+	t.Run("file-backed", func(t *testing.T) {
+		t.Parallel()
+		l, _ := openTestLake(t)
+		seedErase(t, l)
+		n, err := l.CountSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, n)
+		_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		n, err = l.CountSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+	})
+	t.Run("inlined", func(t *testing.T) {
+		t.Parallel()
+		l, dataPath := openTestLake(t)
+		writeErase(t, l, testEvent("i1", "dimo.status", eraseS, eraseT.Add(time.Hour)))
+		assert.Zero(t, countParquetFiles(t, dataPath), "tiny bundle must inline")
+		n, err := l.CountSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, n)
+		_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		n, err = l.CountSubjectRows(ctx, eraseS, &from)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+	})
+}
+
+// seedMoreSubjectRows adds enough subject rows that a delete lands as a delete
+// file instead of being inlined into the catalog.
+func seedMoreSubjectRows(t *testing.T, l *Lake) {
+	t.Helper()
+	var more []cloudevent.StoredEvent
+	for i := range 60 {
+		more = append(more, testEvent(fmt.Sprintf("more%d", i), "dimo.status", eraseS, eraseT.Add(time.Hour)))
+	}
+	for i := range 300 {
+		more = append(more, testEvent(fmt.Sprintf("pad2-%d", i), "dimo.status", "did:dimo:pad", eraseT))
+	}
+	writeErase(t, l, more...)
+}
+
+func deleteFiles(t *testing.T, l *Lake) int {
+	t.Helper()
+	var n int
+	require.NoError(t, l.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM ducklake_list_files('lake','raw_events') WHERE delete_file IS NOT NULL`).Scan(&n))
+	return n
+}
+
+func TestRewriteTables_ReclaimsDeletes(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+	seedErase(t, l)
+	seedMoreSubjectRows(t, l)
+	from := eraseT
+	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	require.Positive(t, deleteFiles(t, l), "delete must leave a merge-on-read delete file")
+
+	require.NoError(t, l.RewriteTables(ctx, []string{"nope", "raw_events"}))
+	assert.Zero(t, deleteFiles(t, l))
+	assert.Equal(t, []string{"s-1"}, subjectIDs(t, l, eraseS))
+}
+
+func TestFilesReleasedSince(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+
+	// Pin the catalog column FilesReleasedSince reads.
+	var col string
+	require.NoError(t, l.DB().QueryRowContext(ctx,
+		`SELECT column_name FROM (DESCRIBE SELECT * FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion)
+		 WHERE column_name = 'schedule_start'`).Scan(&col))
+	assert.Equal(t, "schedule_start", col)
+
+	seedErase(t, l)
+	seedMoreSubjectRows(t, l)
+	from := eraseT
+	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	time.Sleep(20 * time.Millisecond)
+	t0 := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, l.RewriteTables(ctx, []string{"raw_events"}))
+
+	got, err := l.FilesReleasedSince(ctx, t0)
+	require.NoError(t, err)
+	assert.False(t, got, "old snapshots and scheduled files still exist right after the rewrite")
+
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	got, err = l.FilesReleasedSince(ctx, t0)
+	require.NoError(t, err)
+	assert.True(t, got)
+}

@@ -253,3 +253,21 @@ func TestFeed_AlreadyRecordedKeepsProgress(t *testing.T) {
 	require.NotNil(t, got[0].WALDoneAt)
 	assert.True(t, done.Equal(*got[0].WALDoneAt))
 }
+
+func TestFeed_ControlLagsExportHoldsCursor(t *testing.T) {
+	db := openTestDB(t)
+	d := &fakeDirectory{lines: []dirLine{createLine(1, "did:dimo:jjjj"), tombLine(2, "did:dimo:jjjj", "hard")}}
+	c := &fakeControl{state: map[string]*control.State{"did:dimo:jjjj": {DID: "did:dimo:jjjj", Deactivated: false}}}
+	f := newFeed(t, db, d, c)
+	_, err := f.Poll(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, int64(1), cursor(t, db))
+
+	c.mu.Lock()
+	c.state["did:dimo:jjjj"] = &control.State{Deactivated: true, HardDeleted: true}
+	c.mu.Unlock()
+	added, err := f.Poll(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, added)
+	assert.Equal(t, int64(2), cursor(t, db))
+}

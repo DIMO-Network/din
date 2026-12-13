@@ -143,7 +143,15 @@ func (f *Feed) confirm(ctx context.Context, l exportLine, batch []Erasure) (Eras
 	if err != nil {
 		return Erasure{}, false, fmt.Errorf("control %s (seq %d): %w", l.DID, l.Seq, err)
 	}
-	if st == nil || !st.HardDeleted {
+	if st == nil {
+		return Erasure{}, false, fmt.Errorf("control %s (seq %d): empty state", l.DID, l.Seq)
+	}
+	if !st.HardDeleted {
+		if !st.Deactivated {
+			// The export shows a tombstone but /control has not caught up
+			// (tombstones are irreversible): hold the cursor and retry.
+			return Erasure{}, false, fmt.Errorf("control %s (seq %d): not yet deactivated, lagging the export", l.DID, l.Seq)
+		}
 		return Erasure{}, false, nil
 	}
 	return Erasure{Subject: l.DID, From: st.HardDeletedFrom, ConfirmedAt: f.now()}, true, nil

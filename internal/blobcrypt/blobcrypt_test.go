@@ -112,6 +112,7 @@ func (f *fakeStore) PutObject(_ context.Context, _ string, body []byte) error {
 func (f *fakeStore) ListObjectsV2(_ context.Context, _ string) ([]objstore.ObjectInfo, error) {
 	return nil, nil
 }
+func (f *fakeStore) DeleteObjects(_ context.Context, _ []string) error { return nil }
 
 func TestWrapStore_SealsOnPut(t *testing.T) {
 	c, _ := NewCipher(testKey(t))

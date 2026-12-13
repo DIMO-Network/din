@@ -23,6 +23,8 @@ import (
 // SDK's generous defaults. Retries are bounded by maxRetryAttempts.
 const (
 	putObjectTimeout = 30 * time.Second
+	// deleteBatchSize is the S3 DeleteObjects per-request key limit.
+	deleteBatchSize = 1000
 	maxRetryAttempts = 3
 )
 
@@ -53,6 +55,7 @@ type ObjectInfo = objstore.ObjectInfo
 type api interface {
 	PutObject(ctx context.Context, in *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 	ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	DeleteObjects(ctx context.Context, in *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error)
 }
 
 // Client is a bucket-bound S3 wrapper.
@@ -141,4 +144,29 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string) ([]ObjectInfo
 		}
 	}
 	return objects, nil
+}
+
+// DeleteObjects removes keys in batches of at most 1000 (the S3 limit). A
+// missing key is not an error (S3 reports it as deleted). The first per-key
+// error in a response is returned, wrapped.
+func (c *Client) DeleteObjects(ctx context.Context, keys []string) error {
+	for start := 0; start < len(keys); start += deleteBatchSize {
+		end := min(start+deleteBatchSize, len(keys))
+		ids := make([]types.ObjectIdentifier, 0, end-start)
+		for _, k := range keys[start:end] {
+			ids = append(ids, types.ObjectIdentifier{Key: aws.String(k)})
+		}
+		out, err := c.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(c.bucket),
+			Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(true)},
+		})
+		if err != nil {
+			return fmt.Errorf("delete objects in %s: %w", c.bucket, err)
+		}
+		if len(out.Errors) > 0 {
+			e := out.Errors[0]
+			return fmt.Errorf("delete object %s/%s: %s: %s", c.bucket, aws.ToString(e.Key), aws.ToString(e.Code), aws.ToString(e.Message))
+		}
+	}
+	return nil
 }

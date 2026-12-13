@@ -372,3 +372,23 @@ func TestMinIO_EndToEnd_DeviceToDuckLake(t *testing.T) {
 		"SELECT count(*) FROM lake.raw_events").Scan(&n))
 	assert.Equal(t, 1, n, "row survives materialization")
 }
+
+// TestMinIO_DeleteObjects pins DeleteObjects against real S3: listed keys go,
+// a missing key is not an error.
+func TestMinIO_DeleteObjects(t *testing.T) {
+	endpoint := startMinIO(t)
+	ctx := context.Background()
+	const bucket = "din-delete"
+	createMinIOBucket(t, endpoint, bucket)
+	client := newMinIOClient(t, endpoint, bucket)
+
+	for _, k := range []string{"a/1", "a/2", "b/1"} {
+		require.NoError(t, client.PutObject(ctx, k, []byte("x")))
+	}
+	require.NoError(t, client.DeleteObjects(ctx, []string{"a/1", "b/1", "missing"}))
+
+	got, err := client.ListObjectsV2(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "a/2", got[0].Key)
+}

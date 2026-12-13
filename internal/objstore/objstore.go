@@ -19,13 +19,15 @@ type ObjectInfo struct {
 }
 
 // Store is the client surface shared by s3client.Client and fsstore.Client:
-// din writes blobs (split) and lists objects (lake backfill). Consumers keep
-// their own narrower interfaces; Store exists so main can hold either
-// implementation. DuckLake owns reading and deleting lake data through its
-// catalog, so the store surface is write + list only.
+// din writes blobs (split), lists objects (lake backfill) and deletes blobs by
+// exact key (erasure). Consumers keep their own narrower interfaces; Store
+// exists so main can hold either implementation. DuckLake owns reading and
+// deleting lake data through its catalog; DeleteObjects is for blobs only.
 type Store interface {
 	PutObject(ctx context.Context, key string, body []byte) error
 	ListObjectsV2(ctx context.Context, prefix string) ([]ObjectInfo, error)
+	// DeleteObjects removes the objects at keys. A missing key is not an error.
+	DeleteObjects(ctx context.Context, keys []string) error
 }
 
 // IsLocalPath reports whether bucket names a local filesystem root rather

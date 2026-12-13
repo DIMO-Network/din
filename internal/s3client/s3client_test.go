@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -21,6 +22,13 @@ type fakeAPI struct {
 	listPages  []*s3.ListObjectsV2Output
 	listInputs []*s3.ListObjectsV2Input
 	listErr    error
+	delInputs  []*s3.DeleteObjectsInput
+	delErrs    []s3types.Error
+}
+
+func (f *fakeAPI) DeleteObjects(_ context.Context, in *s3.DeleteObjectsInput, _ ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
+	f.delInputs = append(f.delInputs, in)
+	return &s3.DeleteObjectsOutput{Errors: f.delErrs}, nil
 }
 
 func (f *fakeAPI) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
@@ -171,4 +179,43 @@ func TestPutObject_BodyIsReadable(t *testing.T) {
 	got, err := io.ReadAll(api.putInputs[0].Body)
 	require.NoError(t, err)
 	assert.Equal(t, body, got)
+}
+
+func TestS3Client_DeleteObjectsBatches(t *testing.T) {
+	t.Parallel()
+	api := &fakeAPI{}
+	c := newTestClient(api)
+
+	keys := make([]string, 2500)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("blobs/%d", i)
+	}
+	require.NoError(t, c.DeleteObjects(context.Background(), keys))
+
+	require.Len(t, api.delInputs, 3)
+	assert.Len(t, api.delInputs[0].Delete.Objects, 1000)
+	assert.Len(t, api.delInputs[1].Delete.Objects, 1000)
+	assert.Len(t, api.delInputs[2].Delete.Objects, 500)
+	assert.Equal(t, "test-bucket", aws.ToString(api.delInputs[0].Bucket))
+	assert.Equal(t, "blobs/0", aws.ToString(api.delInputs[0].Delete.Objects[0].Key))
+	assert.Equal(t, "blobs/2499", aws.ToString(api.delInputs[2].Delete.Objects[499].Key))
+	assert.True(t, aws.ToBool(api.delInputs[0].Delete.Quiet))
+}
+
+func TestS3Client_DeleteObjectsReturnsPerKeyError(t *testing.T) {
+	t.Parallel()
+	api := &fakeAPI{delErrs: []s3types.Error{{Key: aws.String("k1"), Code: aws.String("AccessDenied"), Message: aws.String("nope")}}}
+	c := newTestClient(api)
+
+	err := c.DeleteObjects(context.Background(), []string{"k1", "k2"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "k1")
+	assert.Contains(t, err.Error(), "AccessDenied")
+}
+
+func TestS3Client_DeleteObjectsEmpty(t *testing.T) {
+	t.Parallel()
+	api := &fakeAPI{}
+	require.NoError(t, newTestClient(api).DeleteObjects(context.Background(), nil))
+	assert.Empty(t, api.delInputs)
 }

@@ -152,3 +152,16 @@ func (c *Client) ListObjectsV2(_ context.Context, prefix string) ([]objstore.Obj
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
 }
+
+// DeleteObjects removes the files at keys. A missing key is not an error.
+func (c *Client) DeleteObjects(ctx context.Context, keys []string) error {
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := os.Remove(c.path(k)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("delete %s: %w", k, err)
+		}
+	}
+	return nil
+}

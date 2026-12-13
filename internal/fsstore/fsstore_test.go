@@ -105,3 +105,19 @@ func TestListObjectsV2_HidesTempFiles(t *testing.T) {
 	require.Len(t, out, 1)
 	assert.Equal(t, "raw/a.parquet", out[0].Key)
 }
+
+func TestFSStore_DeleteObjects(t *testing.T) {
+	t.Parallel()
+	c := newClient(t)
+	ctx := context.Background()
+	for _, k := range []string{"a/1", "a/2", "b/1"} {
+		require.NoError(t, c.PutObject(ctx, k, []byte("x")))
+	}
+
+	require.NoError(t, c.DeleteObjects(ctx, []string{"a/1", "b/1", "missing"}))
+
+	got, err := c.ListObjectsV2(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "a/2", got[0].Key)
+}

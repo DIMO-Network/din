@@ -81,10 +81,14 @@ func TestClampBrokenClock_SkipsAuthoredAndSignedEvents(t *testing.T) {
 	clampBrokenClock(&ev, arrived)
 	assert.True(t, ev.Time.Equal(old), "a relayed event's signed time must be stored as sent")
 
-	// The same event without relay attributes is device telemetry and is clamped.
-	device := cloudevent.StoredEvent{RawEvent: cloudevent.RawEvent{CloudEventHeader: cloudevent.CloudEventHeader{Type: cloudevent.TypeStatus, Time: old}}}
+	// Device telemetry (a hex-address source) is clamped, even when it carries
+	// the relay's arrivedat extension itself.
+	device := cloudevent.StoredEvent{RawEvent: cloudevent.RawEvent{CloudEventHeader: cloudevent.CloudEventHeader{
+		Source: "0x45fbCD3ef7361d156e8b16F5538AE36DEdf61Da8", Type: cloudevent.TypeStatus, Time: old,
+		Extras: map[string]any{admit.ArrivedAtAttr: arrived.Format(time.RFC3339Nano)},
+	}}}
 	clampBrokenClock(&device, arrived)
-	assert.True(t, device.Time.Equal(arrived))
+	assert.True(t, device.Time.Equal(arrived), "a device must not opt out of the clamp with a forged extension")
 
 	// No arrival time (metadata unavailable): leave it alone.
 	noMeta := cloudevent.StoredEvent{RawEvent: cloudevent.RawEvent{CloudEventHeader: cloudevent.CloudEventHeader{Type: cloudevent.TypeStatus, Time: old}}}

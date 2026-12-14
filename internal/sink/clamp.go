@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/DIMO-Network/cloudevent"
-	"github.com/DIMO-Network/din/internal/admit"
 )
 
 // Broken-clock partition clamp (scale review #1). raw_events is partitioned by
@@ -49,10 +48,11 @@ func clampable(ev *cloudevent.StoredEvent) bool {
 		strings.HasPrefix(ev.Type, "dimo.document."):
 		return false
 	}
-	if _, relayed := ev.Extras[admit.ArrivedAtAttr]; relayed {
-		return false
-	}
-	return true
+	// A relayed event's source is the relay's DID (admit requires it to be
+	// the client certificate's). Every other ingest path stores a hex address
+	// as the source (the converter rejects anything else), so a device cannot
+	// opt out of the clamp, as it could by sending an arrivedat extension.
+	return !strings.HasPrefix(ev.Source, "did:")
 }
 
 // clampBrokenClock applies partitionSafeTime to a clampable event in place.

@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -26,6 +28,13 @@ const (
 	cursorDDL = `CREATE TABLE IF NOT EXISTS meta.din_erase_cursor (
 	seq BIGINT,
 	updated_at TIMESTAMP WITH TIME ZONE)`
+
+	// filesDDL holds the data/delete file paths a subject's rewrite replaced:
+	// physical deletion is done once none is left in the catalog. One path may
+	// be stored for several subjects (a shared rewrite).
+	filesDDL = `CREATE TABLE IF NOT EXISTS meta.din_erasure_files (
+	subject VARCHAR,
+	path VARCHAR)`
 )
 
 // Erasure is one hard-deleted car and its erasure progress. From is the start
@@ -44,7 +53,7 @@ type Erasure struct {
 
 // EnsureTables creates the erasure tables if missing.
 func EnsureTables(ctx context.Context, db *sql.DB) error {
-	for _, ddl := range []string{erasuresDDL, cursorDDL} {
+	for _, ddl := range []string{erasuresDDL, cursorDDL, filesDDL} {
 		if _, err := db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("erase ensure tables: %w", err)
 		}
@@ -129,6 +138,78 @@ func saveCursorOn(ctx context.Context, conn *sql.Conn, seq int64, now time.Time)
 		return fmt.Errorf("erase cursor insert: %w", err)
 	}
 	return nil
+}
+
+// queryer is *sql.DB or *sql.Conn.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// erasureFiles returns the file paths recorded for subject, sorted.
+func erasureFiles(ctx context.Context, q queryer, subject string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, "SELECT DISTINCT path FROM meta.din_erasure_files WHERE subject = ? ORDER BY path", subject)
+	if err != nil {
+		return nil, fmt.Errorf("erasure files read: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("erasure files scan: %w", err)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("erasure files rows: %w", err)
+	}
+	return out, nil
+}
+
+// filesInsertBatch bounds the rows per INSERT statement.
+const filesInsertBatch = 500
+
+// addErasureFiles records paths for subject on top of what is stored (a later
+// rewrite never drops an earlier path: it may be scheduled for deletion and so
+// gone from the listing, yet still on disk). Delete-then-insert of the union in
+// one meta transaction; nothing is written when no path is new.
+func addErasureFiles(ctx context.Context, db *sql.DB, subject string, paths []string) error {
+	return inTxn(ctx, db, func(conn *sql.Conn) error {
+		stored, err := erasureFiles(ctx, conn, subject)
+		if err != nil {
+			return err
+		}
+		set := make(map[string]struct{}, len(stored)+len(paths))
+		for _, p := range stored {
+			set[p] = struct{}{}
+		}
+		for _, p := range paths {
+			set[p] = struct{}{}
+		}
+		if len(set) == len(stored) {
+			return nil
+		}
+		all := make([]string, 0, len(set))
+		for p := range set {
+			all = append(all, p)
+		}
+		sort.Strings(all)
+		if _, err := conn.ExecContext(ctx, "DELETE FROM meta.din_erasure_files WHERE subject = ?", subject); err != nil {
+			return fmt.Errorf("erasure files delete: %w", err)
+		}
+		for start := 0; start < len(all); start += filesInsertBatch {
+			chunk := all[start:min(start+filesInsertBatch, len(all))]
+			args := make([]any, 0, 2*len(chunk))
+			for _, p := range chunk {
+				args = append(args, subject, p)
+			}
+			q := "INSERT INTO meta.din_erasure_files VALUES " + strings.TrimSuffix(strings.Repeat("(?, ?), ", len(chunk)), ", ")
+			if _, err := conn.ExecContext(ctx, q, args...); err != nil {
+				return fmt.Errorf("erasure files insert: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 // inTxn runs fn in one transaction on a dedicated connection. The ROLLBACK is

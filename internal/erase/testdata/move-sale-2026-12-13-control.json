@@ -1,0 +1,300 @@
+{
+  "source": "v2-e2e-harness evidence/move-sale-2026-12-13.txt, steps S1, S2 and S3 of the 2026-12-14T04:42Z run; values copied verbatim (key order kept) by a script",
+  "pins": {
+    "did-directory": "da01edc",
+    "dauth": "5a08c7c"
+  },
+  "shape": "Each control object is the harness's eraView (driver/driver.mjs) of a GET /<car>/control body: every field as served, except that each era's number is under n and its controlCommitment under commitment, the did is dropped, and an absent deactivated, hardDeleted or hardDeletedFrom reads false or null. These logs hold no revoke_since, so no era had revocations to drop.",
+  "S1": {
+    "step": "Sale B→C, protected: startTransfer(B) → acceptTransfer(C) → sellCar(B, {erasable: false}) → claimCar(C); C, the summary grant, B",
+    "car": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+    "transfer_operation": {
+      "cid": "QmXjAsU2zZ8rFx5zrie4njrQ5m5kgbFqnzAzbaQwKC15uS",
+      "operation": {
+        "type": "dimo_transfer",
+        "rotationKeys": [
+          "did:key:zQ3shUAFgjGQhXS37g1zmZKFaFPNDvxKXJVxPJavAHD3XSbB9"
+        ],
+        "verificationMethods": {},
+        "alsoKnownAs": [],
+        "services": {
+          "dimo_prior_era": {
+            "type": "DimoPriorEraMode",
+            "endpoint": "protected"
+          }
+        },
+        "controlCommitment": "sha256:odogHrDASHBMKsbnGDidk7hV55hh6SHwEPPCbjmeu2g",
+        "effectiveAt": "2026-12-14T04:42:40Z",
+        "prev": "QmWfZjGDhYrzsaNLoXuVugsvUprBwcqYHdDgQnG8AdAnTp",
+        "sig": "(B's custody key)"
+      }
+    },
+    "control": {
+      "deactivated": false,
+      "hardDeleted": false,
+      "hardDeletedFrom": null,
+      "eras": [
+        {
+          "n": 0,
+          "start": null,
+          "end": "2026-12-14T04:42:40Z",
+          "commitment": "sha256:Ay2EOoUPI5pVJrMWwmx8RV97ET81pS8JZqdEpS1kS8Y"
+        },
+        {
+          "n": 1,
+          "start": "2026-12-14T04:42:40Z",
+          "end": null,
+          "commitment": "sha256:odogHrDASHBMKsbnGDidk7hV55hh6SHwEPPCbjmeu2g"
+        }
+      ]
+    },
+    "C_controller_exchange": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+          "abilities": [
+            "telemetry:read"
+          ],
+          "windows": [
+            [
+              "2026-12-14T04:42:40Z",
+              null
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:p24mg4jqc4jlxwwrqfa3juj4/network.dimo.org.vehicleControl/did:dimo:7gsi6lv2eui5myq246bdqw6i"
+          ],
+          "era": 1
+        }
+      ],
+      "exp": "2026-12-14T06:43:10.000Z"
+    },
+    "C_summary_exchange": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+          "abilities": [
+            "summary:read"
+          ],
+          "windows": [
+            [
+              null,
+              "2026-12-14T04:42:40Z"
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:czjoksrjwdmzj23toohnjddx/network.dimo.delegation/3n4m4pztf6un2"
+          ],
+          "era": 1
+        }
+      ],
+      "exp": "2026-12-14T06:43:10.000Z"
+    },
+    "B_controller_exchange": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+          "abilities": [
+            "telemetry:read"
+          ],
+          "windows": [
+            [
+              null,
+              "2026-12-14T04:42:40Z"
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:czjoksrjwdmzj23toohnjddx/network.dimo.org.vehicleControl/did:dimo:7gsi6lv2eui5myq246bdqw6i"
+          ],
+          "era": 1
+        }
+      ],
+      "exp": "2026-12-14T06:43:10.000Z"
+    }
+  },
+  "S2": {
+    "step": "C hard-deletes X: B's controller exchange still covers B's era (protected); /control hardDeletedFrom = C's era start",
+    "car": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+    "deletion": {
+      "car": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+      "mode": "hard",
+      "cid": "QmRwncLXnWPuqgeSjaGFZXVUX5xYP2LQtUiezoK2Qvb4vF",
+      "deletedAt": "2026-12-14T04:43:10.000Z",
+      "priorErasErased": [],
+      "priorErasRetained": []
+    },
+    "control": {
+      "deactivated": true,
+      "hardDeleted": true,
+      "hardDeletedFrom": "2026-12-14T04:42:40Z",
+      "eras": [
+        {
+          "n": 0,
+          "start": null,
+          "end": "2026-12-14T04:42:40Z",
+          "commitment": "sha256:Ay2EOoUPI5pVJrMWwmx8RV97ET81pS8JZqdEpS1kS8Y"
+        },
+        {
+          "n": 1,
+          "start": "2026-12-14T04:42:40Z",
+          "end": "2026-12-14T04:43:10Z",
+          "commitment": "sha256:odogHrDASHBMKsbnGDidk7hV55hh6SHwEPPCbjmeu2g"
+        }
+      ]
+    },
+    "C_controller_exchange": {
+      "status": 403,
+      "body": {
+        "error": "deleted",
+        "error_description": "vehicle has been deleted"
+      }
+    },
+    "B_controller_exchange": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+          "abilities": [
+            "telemetry:read"
+          ],
+          "windows": [
+            [
+              null,
+              "2026-12-14T04:42:40Z"
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:czjoksrjwdmzj23toohnjddx/network.dimo.org.vehicleControl/did:dimo:7gsi6lv2eui5myq246bdqw6i"
+          ]
+        }
+      ],
+      "exp": "2026-12-14T06:43:40.000Z"
+    },
+    "C_summary_exchange_after_the_delete (recorded)": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:7gsi6lv2eui5myq246bdqw6i",
+          "abilities": [
+            "summary:read"
+          ],
+          "windows": [
+            [
+              null,
+              "2026-12-14T04:42:40Z"
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:czjoksrjwdmzj23toohnjddx/network.dimo.delegation/3n4m4pztf6un2"
+          ]
+        }
+      ],
+      "exp": "2026-12-14T06:43:40.000Z"
+    }
+  },
+  "S3": {
+    "step": "Car Y: sale A→B with erasable: true, then B hard-deletes Y: A's exchange refused (deleted); /control hardDeletedFrom per the walk",
+    "car": "did:dimo:imnlw7qixi5qiuh6jwfz5sn7",
+    "transfer_operation": {
+      "cid": "QmQxXMqw61zDW7swNDAveQY4xvujgPsjZVKisBpamLvrhZ",
+      "operation": {
+        "type": "dimo_transfer",
+        "rotationKeys": [
+          "did:key:zQ3shwMdZLKkj4eA4Kmn3m5y3LnRqEyuAztodUp5BHeLGgAV7"
+        ],
+        "verificationMethods": {},
+        "alsoKnownAs": [],
+        "services": {
+          "dimo_prior_era": {
+            "type": "DimoPriorEraMode",
+            "endpoint": "erasable"
+          }
+        },
+        "controlCommitment": "sha256:azFhZgshxw01cctvWzz2ceqh9gXJnPPiUalYaY8EN3o",
+        "effectiveAt": "2026-12-14T04:43:40Z",
+        "prev": "QmSrbfftodTGNuifrgW1qQ8NxtUNgAR248r4JAKtNmoeeQ",
+        "sig": "(A's custody key)"
+      }
+    },
+    "deletion": {
+      "car": "did:dimo:imnlw7qixi5qiuh6jwfz5sn7",
+      "mode": "hard",
+      "cid": "QmefnaL4B5s6vepCYSZrYJhinJTPffY6EQfg8RMJBHM5bw",
+      "deletedAt": "2026-12-14T04:43:40.000Z",
+      "priorErasErased": [
+        0
+      ],
+      "priorErasRetained": []
+    },
+    "control_after_the_sale": {
+      "deactivated": false,
+      "hardDeleted": false,
+      "hardDeletedFrom": null,
+      "eras": [
+        {
+          "n": 0,
+          "start": null,
+          "end": "2026-12-14T04:43:40Z",
+          "commitment": "sha256:MDRJzkeYZBKwhapm0y5lNH7-CtTRanK7UwY-m1-e74M"
+        },
+        {
+          "n": 1,
+          "start": "2026-12-14T04:43:40Z",
+          "end": null,
+          "commitment": "sha256:azFhZgshxw01cctvWzz2ceqh9gXJnPPiUalYaY8EN3o"
+        }
+      ]
+    },
+    "control": {
+      "deactivated": true,
+      "hardDeleted": true,
+      "hardDeletedFrom": null,
+      "eras": [
+        {
+          "n": 0,
+          "start": null,
+          "end": "2026-12-14T04:43:40Z",
+          "commitment": "sha256:MDRJzkeYZBKwhapm0y5lNH7-CtTRanK7UwY-m1-e74M"
+        },
+        {
+          "n": 1,
+          "start": "2026-12-14T04:43:40Z",
+          "end": "2026-12-14T04:43:40Z",
+          "commitment": "sha256:azFhZgshxw01cctvWzz2ceqh9gXJnPPiUalYaY8EN3o"
+        }
+      ]
+    },
+    "A_controller_exchange_before": {
+      "status": 200,
+      "grants": [
+        {
+          "subject": "did:dimo:imnlw7qixi5qiuh6jwfz5sn7",
+          "abilities": [
+            "telemetry:read"
+          ],
+          "windows": [
+            [
+              null,
+              null
+            ]
+          ],
+          "chain": [
+            "at://did:dimo:24uswa5dsb7fvorevmils24y/network.dimo.org.vehicleControl/did:dimo:imnlw7qixi5qiuh6jwfz5sn7"
+          ],
+          "era": 0
+        }
+      ],
+      "exp": "2026-12-14T06:43:40.000Z"
+    },
+    "A_controller_exchange": {
+      "status": 403,
+      "body": {
+        "error": "deleted",
+        "error_description": "vehicle has been deleted"
+      }
+    }
+  }
+}

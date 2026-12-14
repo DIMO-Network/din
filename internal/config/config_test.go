@@ -152,9 +152,35 @@ func TestLoadErase(t *testing.T) {
 		}},
 		{name: "relative url", env: map[string]string{"ERASE_DIRECTORY_URL": "did.example"}, wantErr: true},
 		{name: "settle below floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "1m"}, wantErr: true},
-		{name: "settle at floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "8m"}},
+		// Default hard cap 5m: 5m + the 5m flush timeout.
+		{name: "old 8m floor refused", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "8m"}, wantErr: true},
+		{name: "just under floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "9m59s"}, wantErr: true},
+		{name: "settle at floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "10m"}},
+		// Hard cap 10m: the flush timeout caps at 5m, floor 15m.
 		{name: "floor follows hard cap", hard: 10 * time.Minute,
-			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "10m"}, wantErr: true},
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "14m"}, wantErr: true},
+		{name: "at floor for a 10m hard cap", hard: 10 * time.Minute,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "15m"}},
+		// Hard cap 2m: 2m + the 4m flush timeout (hard+2m), floor 6m.
+		{name: "flush timeout follows a small hard cap", hard: 2 * time.Minute,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "5m59s"}, wantErr: true},
+		{name: "at floor for a 2m hard cap", hard: 2 * time.Minute,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "6m"}},
+		// Hard cap 10s: hard+flush would be 2m20s; the floor never drops below hard + 3m.
+		{name: "never below hard + 3m", hard: 10 * time.Second,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "3m9s"}, wantErr: true},
+		{name: "at hard + 3m for a 10s hard cap", hard: 10 * time.Second,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "3m10s"}},
+		{name: "trailing slash trimmed", env: map[string]string{"ERASE_DIRECTORY_URL": "http://did.svc:8080//"}, check: func(t *testing.T, s Settings) {
+			if s.EraseDirectoryURL != "http://did.svc:8080" {
+				t.Errorf("EraseDirectoryURL = %q, want no trailing slash", s.EraseDirectoryURL)
+			}
+		}},
+		{name: "path kept, trailing slash trimmed", env: map[string]string{"ERASE_DIRECTORY_URL": "https://d.example/dir/"}, check: func(t *testing.T, s Settings) {
+			if s.EraseDirectoryURL != "https://d.example/dir" {
+				t.Errorf("EraseDirectoryURL = %q, want https://d.example/dir", s.EraseDirectoryURL)
+			}
+		}},
 		{name: "bad interval", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_POLL_INTERVAL": "0s"}, wantErr: true},
 		{name: "settle unchecked when off", env: map[string]string{"ERASE_SETTLE": "1m"}},
 	}

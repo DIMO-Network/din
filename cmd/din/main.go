@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	dirclient "github.com/DIMO-Network/did-directory/pkg/client"
 	"github.com/DIMO-Network/din/internal/admit"
 	"github.com/DIMO-Network/din/internal/attest"
 	"github.com/DIMO-Network/din/internal/blobcrypt"
@@ -25,6 +26,7 @@ import (
 	"github.com/DIMO-Network/din/internal/convert"
 	"github.com/DIMO-Network/din/internal/decodestream"
 	"github.com/DIMO-Network/din/internal/documents"
+	"github.com/DIMO-Network/din/internal/erase"
 	"github.com/DIMO-Network/din/internal/fsstore"
 	"github.com/DIMO-Network/din/internal/handler"
 	"github.com/DIMO-Network/din/internal/lake"
@@ -161,6 +163,10 @@ func runMaintenance(log zerolog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if err := checkEraseNATS(settings); err != nil {
+		return err
+	}
+
 	lk, err := lake.Open(ctx, lakeConfig(settings))
 	if err != nil {
 		return err
@@ -173,7 +179,82 @@ func runMaintenance(log zerolog.Logger) error {
 	group, gctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return serveHTTP(gctx, opsSrv, false, log) })
 	group.Go(func() error { return maintainer.Run(gctx) })
+	if settings.EraseDirectoryURL != "" {
+		// The eraser purges the real WAL, so it needs its own NATS connection.
+		conn, err := nats.Connect(settings.NATSURL, natsOptions(log)...)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		js, err := jetstream.New(conn)
+		if err != nil {
+			return err
+		}
+		blobs, err := newObjectStore(ctx, settings, settings.BlobBucket)
+		if err != nil {
+			return err
+		}
+		eraser, err := newEraser(ctx, settings, lk, js, blobs, log)
+		if err != nil {
+			return err
+		}
+		group.Go(func() error { return eraser.Run(gctx) })
+	}
 	return group.Wait()
+}
+
+// natsOptions are the external-NATS connect options: reconnect forever so a
+// NATS outage self-heals instead of leaving the process dead after nats.go's
+// default 60 attempts.
+func natsOptions(log zerolog.Logger) []nats.Option {
+	return []nats.Option{
+		nats.MaxReconnects(-1),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			log.Warn().Err(err).Msg("NATS disconnected; reconnecting")
+		}),
+		nats.ReconnectHandler(func(c *nats.Conn) {
+			// Redacted: NATS_URL may carry userinfo (user:pass@host) and this logs
+			// the live server URL on every reconnect.
+			log.Info().Str("url", c.ConnectedUrlRedacted()).Msg("NATS reconnected")
+		}),
+	}
+}
+
+// checkEraseNATS refuses the eraser on embedded NATS: the embedded WAL is
+// reachable only inside the ingest process, so a separate maintenance process
+// could not purge it.
+func checkEraseNATS(settings config.Settings) error {
+	if settings.EraseDirectoryURL != "" && settings.NATSMode == "embedded" {
+		return errors.New("ERASE_DIRECTORY_URL is set with NATS_MODE=embedded: the eraser must purge the real WAL; use NATS_MODE=external")
+	}
+	return nil
+}
+
+// eraseConfig builds the eraser config from settings.
+func eraseConfig(settings config.Settings) erase.Config {
+	return erase.Config{Interval: settings.EraseInterval, Settle: settings.EraseSettle}
+}
+
+// eraseHTTPTimeout bounds every call to did-directory (export pages, /control).
+const eraseHTTPTimeout = 30 * time.Second
+
+// newEraser creates the erasure tables and wires the eraser over the lake, the
+// blob store, the directory and the NATS WAL.
+func newEraser(ctx context.Context, settings config.Settings, lk *lake.Lake, js jetstream.JetStream, blobs objstore.Store, log zerolog.Logger) (*erase.Eraser, error) {
+	if err := erase.EnsureTables(ctx, lk.DB()); err != nil {
+		return nil, err
+	}
+	feed := &erase.Feed{
+		BaseURL: settings.EraseDirectoryURL,
+		HTTP:    &http.Client{Timeout: eraseHTTPTimeout},
+		Control: dirclient.New(settings.EraseDirectoryURL),
+		DB:      lk.DB(),
+	}
+	partitions := settings.NATSStreamPartitions
+	wal := func(ctx context.Context, subject string) (bool, error) {
+		return stream.PurgeSubject(ctx, js, subject, partitions)
+	}
+	return erase.New(eraseConfig(settings), feed, lk, blobs, wal, log), nil
 }
 
 func lakeConfig(settings config.Settings) lake.Config {
@@ -264,18 +345,7 @@ func run(log zerolog.Logger) error {
 		// connection permanently, which would leave ingest dead — while /ready stays
 		// latched 200 — until a manual pod restart. Keep retrying so a NATS outage
 		// self-heals; failed publishes meanwhile return 503 so devices retry.
-		opts := []nats.Option{
-			nats.MaxReconnects(-1),
-			nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-				log.Warn().Err(err).Msg("NATS disconnected; reconnecting")
-			}),
-			nats.ReconnectHandler(func(c *nats.Conn) {
-				// Redacted: NATS_URL may carry userinfo (user:pass@host) and this logs
-				// the live server URL on every reconnect.
-				log.Info().Str("url", c.ConnectedUrlRedacted()).Msg("NATS reconnected")
-			}),
-		}
-		if conn, err = nats.Connect(settings.NATSURL, opts...); err != nil {
+		if conn, err = nats.Connect(settings.NATSURL, natsOptions(log)...); err != nil {
 			return err
 		}
 	}
@@ -470,6 +540,13 @@ func run(log zerolog.Logger) error {
 	if settings.LakeMaintenanceEnabled {
 		maintainer := lake.NewMaintainer(lk, maintConfig(settings), log)
 		group.Go(func() error { return maintainer.Run(gctx) })
+		if settings.EraseDirectoryURL != "" {
+			eraser, err := newEraser(ctx, settings, lk, js, blobStore, log)
+			if err != nil {
+				return err
+			}
+			group.Go(func() error { return eraser.Run(gctx) })
+		}
 	}
 	if settings.DecodeStreamEnabled {
 		// The bridge gets its own JetStream context so its per-signal-name async

@@ -131,3 +131,46 @@ func TestLoadDocuments(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadErase(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     map[string]string
+		hard    time.Duration
+		wantErr bool
+		check   func(*testing.T, Settings)
+	}{
+		{name: "off by default", check: func(t *testing.T, s Settings) {
+			if s.EraseDirectoryURL != "" {
+				t.Errorf("EraseDirectoryURL = %q, want empty", s.EraseDirectoryURL)
+			}
+		}},
+		{name: "defaults", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example"}, check: func(t *testing.T, s Settings) {
+			if s.EraseInterval != 30*time.Second || s.EraseSettle != 10*time.Minute {
+				t.Errorf("interval/settle = %v/%v, want 30s/10m", s.EraseInterval, s.EraseSettle)
+			}
+		}},
+		{name: "relative url", env: map[string]string{"ERASE_DIRECTORY_URL": "did.example"}, wantErr: true},
+		{name: "settle below floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "1m"}, wantErr: true},
+		{name: "settle at floor", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "8m"}},
+		{name: "floor follows hard cap", hard: 10 * time.Minute,
+			env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_SETTLE": "10m"}, wantErr: true},
+		{name: "bad interval", env: map[string]string{"ERASE_DIRECTORY_URL": "https://did.example", "ERASE_POLL_INTERVAL": "0s"}, wantErr: true},
+		{name: "settle unchecked when off", env: map[string]string{"ERASE_SETTLE": "1m"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{"ERASE_DIRECTORY_URL", "ERASE_POLL_INTERVAL", "ERASE_SETTLE"} {
+				t.Setenv(k, tc.env[k])
+			}
+			s := Settings{SinkMaxAgeHard: tc.hard}
+			err := s.loadErase()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadErase() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.check != nil {
+				tc.check(t, s)
+			}
+		})
+	}
+}

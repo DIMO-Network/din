@@ -49,6 +49,11 @@ env:
   TOKEN_EXCHANGE_ISSUER_URL: https://auth.dev.dimo.zone
   DOCUMENT_SIZE_THRESHOLD: '1048576'
   BLOB_BUCKET: dimo-blob-storage-dev
+  # Erasure on hard delete. Empty = off. Set to the did-directory base URL to turn it on
+  # in the maintenance process (and the in-process maintainer on single-node). Needs
+  # NATS_MODE=external and s3:DeleteObject on the blob bucket. ERASE_SETTLE (default 10m)
+  # must be >= SINK_MAX_AGE_HARD + 3m.
+  ERASE_DIRECTORY_URL: ''
   BLOB_PREFIX: cloudevent/blobs/
   # BLOB_ENCRYPTION_KEY (base64 of 32 bytes, AES-256) seals externalized blob
   # payloads client-side so a leaked blob-bucket credential yields ciphertext —

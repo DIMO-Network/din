@@ -24,6 +24,8 @@ Raw events live in a DuckLake: parquet files under `DUCKLAKE_DATA_PATH`, tracked
 The table is partitioned by `(type, year(time), month(time), day(time))` and sorted by `(subject, time)`. The year/month/day triple is required for a date partition — DuckLake's `day(x)` alone extracts day-of-month (1–31), not a date. Bundles smaller than DuckLake's inlining threshold are stored as catalog rows and materialized to parquet by maintenance.
 
 Blobs (>1MB payloads) keep their own bucket: `BLOB_BUCKET` is an S3 bucket name or absolute local path (filesystem writes are crash-safe: temp file + fsync + atomic rename).
+| `ERASE_DIRECTORY_URL` | no | did-directory base URL; setting it turns on [erasure on hard delete](#erasure-on-hard-delete). Unset (default) = off. Needs `NATS_MODE=external` for `din maintain` |
+| `ERASE_POLL_INTERVAL` / `ERASE_SETTLE` | no | defaults 30s / 10m; settle must be at least `SINK_MAX_AGE_HARD` (default 5m) + 3m |
 
 ### Maintenance
 
@@ -33,6 +35,18 @@ Run **exactly one** maintenance process per catalog:
 
 - single-node: `LAKE_MAINTENANCE_ENABLED=true` in the service (runs every `LAKE_MAINTENANCE_INTERVAL`, default 15m), or
 - multi-replica: the chart's `maintenance.enabled` runs a dedicated single-replica Deployment (`din maintain`) — long-lived, so its health gauge `din_lake_oldest_unexpired_snapshot_age_seconds` stays scrapable. Alert when it approaches `LAKE_SNAPSHOT_RETENTION`.
+
+### Erasure on hard delete
+
+With `ERASE_DIRECTORY_URL` set, the maintenance process tails did-directory's `/export` feed. A tombstone counts only when `/control` confirms `hardDeleted`; a soft delete or an unconfirmed line erases nothing. Progress lives in `meta.din_erasures`, so a restart resumes.
+
+- **What is erased:** the car's final era, meaning raw rows whose envelope `time` is at or after `HardDeletedFrom`. When `HardDeletedFrom` is absent, the car was hard-deleted from genesis and everything under its DID goes. Blobs go by the exact keys read from the rows (`data_index_key`), then the rows, then the car's WAL messages.
+- **Time bounds:** serving stops at once (org host, dq). Tables, blobs and WAL clear within about 15 minutes: a second pass runs `ERASE_SETTLE` after the first to catch rows the sink still held in memory, and completion waits for a recount of zero. The Parquet bytes go once the rewrite finishes (after dq is done too) and the replaced files age out past snapshot expiry.
+- **What stays:** data under legacy `did:erc721:` subjects (not linked to the car's `did:dimo` DID), catalog PITR backups and noncurrent bucket versions until their retention ends, and any copy a grantee already downloaded.
+- **Permissions:** the blob bucket role needs `s3:DeleteObject` (GCS: object delete).
+- **Alert:** `DinErasureStalled` fires when the oldest pending erasure is over 2h old.
+
+`din maintain` refuses `NATS_MODE=embedded` while the eraser is on, because the embedded WAL is reachable only in-process. In single-node mode the in-process maintainer runs the eraser too.
 
 ### Consumer progress floor
 

@@ -132,6 +132,22 @@ spec:
               din_lake_maintenance_step_seconds and din_lake_maintenance_errors_total,
               whether the merge budget is spent every cycle, and the maintenance
               pod's CPU/memory sizing.
+    - name: din-erasure
+      rules:
+        - alert: DinErasureStalled
+          expr: din_erase_oldest_pending_seconds > 7200 and din_erase_pending > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: a hard-delete erasure has been pending for over 2h
+            description: >-
+              A car's hard delete was confirmed but its erasure (WAL purge, blob
+              and row deletes, settle pass, rewrite) has not completed. The
+              eraser retries every tick, so a stall means a step keeps failing:
+              check din_erase_step_errors_total and the maintenance pod logs
+              (component=eraser), the blob bucket delete permission, and dq's
+              progress (rewrite waits for dq's done_at).
     - name: din-ingest
       rules:
         - alert: DinSinkPoisonRows

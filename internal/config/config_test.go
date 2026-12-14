@@ -1,10 +1,93 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// loadWithRequiredEnvErr runs Load with the minimum required environment plus
+// any extra overrides, returning Load's error for validation tests.
+func loadWithRequiredEnvErr(t *testing.T, extra map[string]string) (Settings, error) {
+	t.Helper()
+	dir := t.TempDir()
+	base := map[string]string{
+		"DUCKLAKE_CATALOG_DSN":    filepath.Join(dir, "meta.ducklake"),
+		"DUCKLAKE_DATA_PATH":      filepath.Join(dir, "data"),
+		"VEHICLE_NFT_ADDRESS":     "0x45fbCD3ef7361d156e8b16F5538AE36DEdf61Da8",
+		"AFTERMARKET_NFT_ADDRESS": "0x325b45949C833986bC98e98a49F3CA5C5c4643B5",
+		"SYNTHETIC_NFT_ADDRESS":   "0x78513c8CB4D6B6079f813850376bc9c7fc8aE67f",
+	}
+	for k, v := range base {
+		t.Setenv(k, v)
+	}
+	for k, v := range extra {
+		t.Setenv(k, v)
+	}
+	return Load()
+}
+
+// loadWithRequiredEnv is loadWithRequiredEnvErr for the happy path — the
+// wiring-level counterpart to the pure-function tests below, so a new
+// setting's default and env override are both pinned.
+func loadWithRequiredEnv(t *testing.T, extra map[string]string) Settings {
+	t.Helper()
+	s, err := loadWithRequiredEnvErr(t, extra)
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	return s
+}
+
+// NATS_DUPLICATE_WINDOW tunes the INGEST_RAW dedup horizon: it must exceed the
+// slowest device's retry backoff after an unobserved publish success, or the
+// retry lands outside the window and dedups nowhere (scale review #16).
+func TestLoad_NATSDuplicateWindow(t *testing.T) {
+	if got := loadWithRequiredEnv(t, nil).NATSDuplicateWindow; got != 2*time.Minute {
+		t.Fatalf("default NATSDuplicateWindow = %v, want 2m", got)
+	}
+	if got := loadWithRequiredEnv(t, map[string]string{"NATS_DUPLICATE_WINDOW": "10m"}).NATSDuplicateWindow; got != 10*time.Minute {
+		t.Fatalf("NATSDuplicateWindow override = %v, want 10m", got)
+	}
+}
+
+// NATS_DUPLICATE_WINDOW must fit the stream it configures: nats-server
+// hard-rejects a stream whose Duplicates exceeds MaxAge (48h for INGEST_RAW)
+// at provisioning — a boot-time CrashLoop instead of a config error — and a
+// zero or negative window would ask for no dedup at all. Reject both at load.
+func TestLoad_NATSDuplicateWindowValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		val     string
+		wantErr bool
+	}{
+		{"upper bound (the raw MaxAge) is valid", "48h", false},
+		{"above the raw MaxAge", "48h1s", true},
+		{"zero", "0s", true},
+		{"negative", "-1m", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadWithRequiredEnvErr(t, map[string]string{"NATS_DUPLICATE_WINDOW": tc.val})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Load() with NATS_DUPLICATE_WINDOW=%s err = %v, wantErr %v", tc.val, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// ATTEST_RPC_MAX_CONCURRENT caps concurrent ERC-1271 eth_calls — event.Source
+// (the call target) is caller-controlled, so the cap must exist out of the box
+// (scale review #3).
+func TestLoad_AttestRPCMaxConcurrent(t *testing.T) {
+	if got := loadWithRequiredEnv(t, nil).AttestRPCMaxConcurrent; got != 16 {
+		t.Fatalf("default AttestRPCMaxConcurrent = %d, want 16", got)
+	}
+	if got := loadWithRequiredEnv(t, map[string]string{"ATTEST_RPC_MAX_CONCURRENT": "4"}).AttestRPCMaxConcurrent; got != 4 {
+		t.Fatalf("AttestRPCMaxConcurrent override = %d, want 4", got)
+	}
+}
 
 // S3_KMS_KEY_ID must be a KMS ARN: DuckLake's S3 secret KMS_KEY_ID wants the full
 // ARN form, so a bare key-id or typo is rejected at config load rather than 400ing

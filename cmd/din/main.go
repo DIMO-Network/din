@@ -44,6 +44,18 @@ import (
 // publishAckTimeout bounds the wait for each JetStream publish ack (see jetstream.New).
 const publishAckTimeout = 10 * time.Second
 
+// writeTimeoutMargin is the headroom added to publishAckTimeout for the ingest servers'
+// response WriteTimeout, so a handler that waited the full ack budget still has time to
+// write its 503+Retry-After before the socket deadline fires (scale review #5).
+const writeTimeoutMargin = 5 * time.Second
+
+// attestationPrePublishBudget covers the work the attestation handler does BEFORE the
+// publish ack — an on-chain ERC-1271 signature verify (erc1271CallTimeout, 5s) plus an
+// optional blob PUT — so the attestation WriteTimeout must budget it ON TOP of
+// publishAckTimeout, or a compound-slow attestation has its 503+Retry-After cut off mid-
+// write exactly like the mismatch #5 fixes for the connection path.
+const attestationPrePublishBudget = 15 * time.Second
+
 func main() {
 	log := zerolog.New(os.Stdout).With().Timestamp().Str("app", "din").Logger()
 	// Stamp the build commit on every log line so a running pod reports its version
@@ -198,6 +210,40 @@ func lakeConfig(settings config.Settings) lake.Config {
 	}
 }
 
+// logCatalogConnBudget emits this pod's worst-case PG-catalog connection demand
+// at boot — ALWAYS, so ops can read the (partitions*writer_conns+2)*2 formula
+// off the logs — and escalates to a loud warning when one pod alone would take
+// more than a quarter of the server's max_connections (scale review #11; see
+// lake.CatalogConnBudget for the heuristic). Best-effort: an unreadable
+// max_connections logs and moves on, never blocks boot.
+func logCatalogConnBudget(ctx context.Context, lk *lake.Lake, settings config.Settings, log zerolog.Logger) {
+	maxConns, err := lk.CatalogMaxConnections(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("could not read catalog max_connections; skipping the connection budget check")
+		return
+	}
+	if maxConns == 0 {
+		return // file catalog — nothing to budget against
+	}
+	podConns, warn := lake.CatalogConnBudget(settings.NATSStreamPartitions, settings.LakeWriterConnections, maxConns)
+	evt := log.Info()
+	if warn {
+		evt = log.Warn()
+	}
+	evt = evt.Int("partitions", settings.NATSStreamPartitions).
+		Int("writer_connections", settings.LakeWriterConnections).
+		Int("duckdb_pool_max_conns", lakeConfig(settings).MaxConns).
+		Int("pod_pg_conns_worst_case", podConns).
+		Int("pg_max_connections", maxConns)
+	if warn {
+		evt.Msg("PG catalog connection budget EXCEEDED: this pod's worst case is more than a quarter of max_connections — " +
+			"din replicas + dq + maintenance together will exhaust the catalog; lower NATS_STREAM_PARTITIONS / " +
+			"LAKE_WRITER_CONNECTIONS, raise max_connections, or front the catalog with PgBouncer")
+		return
+	}
+	evt.Msg("PG catalog connection budget: worst case is (partitions*writer_conns+2)*2 libpq conns per pod")
+}
+
 // maintConfig builds the maintainer config from settings. Single source of
 // truth so every caller plumbs the same fields — notably ConsumerStaleness,
 // which gates how long a lagging consumer (dq) is protected from snapshot
@@ -300,7 +346,8 @@ func run(log zerolog.Logger) error {
 	streamCfg.Replicas = settings.NATSReplicas
 	streamCfg.Partitions = settings.NATSStreamPartitions
 	streamCfg.MaxBytes = settings.NATSStreamMaxBytes
-	rawStreams, err := stream.EnsureStreams(ctx, js, streamCfg)
+	streamCfg.DuplicateWindow = settings.NATSDuplicateWindow
+	rawStreams, err := stream.EnsureStreams(ctx, js, streamCfg, log)
 	if err != nil {
 		return err
 	}
@@ -313,6 +360,7 @@ func run(log zerolog.Logger) error {
 		return err
 	}
 	defer lk.Close() //nolint:errcheck
+	logCatalogConnBudget(ctx, lk, settings, log)
 
 	if settings.BlobBucket == "" {
 		return errors.New("BLOB_BUCKET is required")
@@ -332,7 +380,7 @@ func run(log zerolog.Logger) error {
 		SyntheticNFTAddress:   settings.SyntheticNFTAddress,
 	}
 	converter := convert.NewConverter(log, convertCfg)
-	verifier, err := attest.NewVerifier(settings.RPCURL, log)
+	verifier, err := attest.NewVerifier(settings.RPCURL, settings.AttestRPCMaxConcurrent, log)
 	if err != nil {
 		return err
 	}
@@ -376,7 +424,12 @@ func run(log zerolog.Logger) error {
 		MaxBodyBytes:   settings.MaxBodyBytes,
 		RateLimitRPS:   settings.RateLimitRPS,
 		RateLimitBurst: settings.RateLimitBurst,
-		Logger:         log,
+		// Write budget must exceed the publish-ack budget: the handler blocks up to
+		// publishAckTimeout awaiting the JetStream ack before writing a 503+Retry-After,
+		// which the socket WriteTimeout must not cut short (scale review #5).
+		// A source's admission (handler.AdmitTimeout) runs before the publish (#5).
+		WriteTimeout: publishAckTimeout + handler.AdmitTimeout + writeTimeoutMargin,
+		Logger:       log,
 	}, postOnly(handlers.Connection()))
 	if err != nil {
 		return err
@@ -388,8 +441,10 @@ func run(log zerolog.Logger) error {
 		MaxBodyBytes:           settings.MaxBodyBytes,
 		RateLimitRPS:           settings.RateLimitRPS,
 		RateLimitBurst:         settings.RateLimitBurst,
-		Logger:                 log,
-		Documents:              documentsHandler,
+		// Budget the pre-publish ERC-1271 verify + blob PUT on top of the ack budget (#5).
+		WriteTimeout: publishAckTimeout + attestationPrePublishBudget + writeTimeoutMargin,
+		Logger:       log,
+		Documents:    documentsHandler,
 	}, postOnly(handlers.Attestation()))
 	if err != nil {
 		return err

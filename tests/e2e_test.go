@@ -70,7 +70,7 @@ func TestEndToEnd_DeviceToDuckLakeAndTriggers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	rawStreams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	rawStreams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 
 	lk := openTestLake(t)

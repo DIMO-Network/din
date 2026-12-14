@@ -36,7 +36,7 @@ func setup(t *testing.T) jetstream.JetStream {
 	js, err := jetstream.New(conn)
 	require.NoError(t, err)
 
-	_, err = stream.EnsureStreams(context.Background(), js, stream.DefaultConfig())
+	_, err = stream.EnsureStreams(context.Background(), js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 	return js
 }

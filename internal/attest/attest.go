@@ -15,7 +15,6 @@ import (
 
 	"github.com/DIMO-Network/cloudevent"
 	"github.com/DIMO-Network/din/internal/convert"
-	"github.com/DIMO-Network/din/internal/web3"
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -23,6 +22,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/rs/zerolog"
 	"github.com/segmentio/ksuid"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
 
 // MaxTombstoneReasonBytes caps the length of the reason field in a tombstone
@@ -34,6 +35,13 @@ const MaxTombstoneReasonBytes = 512
 // or signatures. It is the same sentinel used by the convert package, so
 // errors.Is works across both.
 var ErrValidation = convert.ErrValidation
+
+// ErrUnavailable marks 503-class retryable saturation on the attestation path:
+// the ERC-1271 eth_call concurrency cap was still full at the request deadline
+// (see erc1271.go). The handler maps it to 503+Retry-After like a stream
+// publish stall, so callers back off and retry instead of treating a capacity
+// blip as a hard failure.
+var ErrUnavailable = errors.New("attestation verification temporarily unavailable")
 
 var erc1271magicValue = [4]byte{0x16, 0x26, 0xba, 0x7e}
 
@@ -47,27 +55,48 @@ type Attestation struct {
 
 // Verifier parses attestation payloads and verifies their signatures. EOA
 // signatures are checked locally; ERC-1271 signatures are checked against the
-// source contract via the configured Ethereum backend.
+// source contract via the configured Ethereum backend, behind the cache /
+// singleflight / concurrency-cap guards in erc1271.go (scale review #3).
 type Verifier struct {
 	logger  zerolog.Logger
 	backend bind.ContractBackend
+	// erc1271Cache collapses repeats, erc1271Flight collapses concurrent
+	// identical verifications, and rpcSem bounds total in-flight eth_calls —
+	// event.Source (the call target) is caller-controlled, so nothing upstream
+	// bounds the fan-out onto the single RPC_URL.
+	erc1271Cache     *erc1271Cache
+	erc1271Flight    singleflight.Group
+	rpcSem           *semaphore.Weighted
+	rpcMaxConcurrent int
+	// erc1271Timeout bounds each eth_call flight (erc1271CallTimeout in prod);
+	// a field only so tests can shrink it without waiting out real seconds.
+	erc1271Timeout time.Duration
 }
 
 // NewVerifier dials rpcURL and returns a Verifier backed by that client.
-func NewVerifier(rpcURL string, logger zerolog.Logger) (*Verifier, error) {
+// rpcMaxConcurrent caps concurrent ERC-1271 eth_calls (ATTEST_RPC_MAX_CONCURRENT);
+// <=0 takes the package default.
+func NewVerifier(rpcURL string, rpcMaxConcurrent int, logger zerolog.Logger) (*Verifier, error) {
 	client, err := ethclient.Dial(rpcURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to rpc url %s: %w", rpcURL, err)
 	}
-	return NewVerifierWithBackend(client, logger), nil
+	return NewVerifierWithBackend(client, rpcMaxConcurrent, logger), nil
 }
 
 // NewVerifierWithBackend returns a Verifier using the given contract backend
-// for ERC-1271 signature checks.
-func NewVerifierWithBackend(backend bind.ContractBackend, logger zerolog.Logger) *Verifier {
+// for ERC-1271 signature checks. rpcMaxConcurrent <=0 takes the package default.
+func NewVerifierWithBackend(backend bind.ContractBackend, rpcMaxConcurrent int, logger zerolog.Logger) *Verifier {
+	if rpcMaxConcurrent <= 0 {
+		rpcMaxConcurrent = defaultRPCMaxConcurrent
+	}
 	return &Verifier{
-		logger:  logger,
-		backend: backend,
+		logger:           logger,
+		backend:          backend,
+		erc1271Cache:     newERC1271Cache(),
+		rpcSem:           semaphore.NewWeighted(int64(rpcMaxConcurrent)),
+		rpcMaxConcurrent: rpcMaxConcurrent,
+		erc1271Timeout:   erc1271CallTimeout,
 	}
 }
 
@@ -239,27 +268,4 @@ func verifyEOASignature(signature []byte, msgHash []byte, source common.Address)
 	}
 	recoveredAddress := crypto.PubkeyToAddress(*pubKey)
 	return source == recoveredAddress, nil
-}
-
-// erc1271CallTimeout bounds the on-chain ERC-1271 eth_call. It runs on the
-// request ctx, but the HTTP WriteTimeout only sets a socket write deadline — it
-// does not cancel ctx — so without an explicit bound a slow or unresponsive
-// RPC_URL pins the ingest handler goroutine indefinitely, letting one client
-// amplify each cheap request into an unbounded upstream wait.
-const erc1271CallTimeout = 5 * time.Second
-
-func (v *Verifier) verifyERC1271Signature(ctx context.Context, signature []byte, msgHash common.Hash, source common.Address) (bool, error) {
-	contract, err := web3.NewErc1271(source, v.backend)
-	if err != nil {
-		return false, fmt.Errorf("failed to connect to address: %s: %w", source, err)
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, erc1271CallTimeout)
-	defer cancel()
-	result, err := contract.IsValidSignature(&bind.CallOpts{Context: ctx}, msgHash, signature)
-	if err != nil {
-		return false, fmt.Errorf("failed to validate signature with contract: %w", err)
-	}
-
-	return result == erc1271magicValue, nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DIMO-Network/cloudevent"
 	"github.com/DIMO-Network/din/internal/admit"
@@ -69,5 +70,33 @@ func TestConnection_DIDSourceErrors(t *testing.T) {
 		if pub.batchCalls != 0 {
 			t.Errorf("nothing may be published on a refusal")
 		}
+	}
+}
+
+// deadlineAdmitter reports whether it got a deadline and fails with the bare
+// context error once it passes, as an unclassified client error would.
+type deadlineAdmitter struct{ deadline time.Duration }
+
+func (d *deadlineAdmitter) Admit(ctx context.Context, _ string, _ []byte) ([]cloudevent.RawEvent, error) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return nil, fmt.Errorf("admission must run under a deadline")
+	}
+	d.deadline = time.Until(dl)
+	return nil, context.DeadlineExceeded
+}
+
+// Admission is bounded by AdmitTimeout, and a deadline it did not classify is
+// a retryable 503, so the connection server's write budget holds.
+func TestConnection_DIDSourceAdmissionIsBounded(t *testing.T) {
+	pub := &fakePublisher{}
+	adm := &deadlineAdmitter{}
+	h := &Handlers{Admitter: adm, Splitter: passSplitter{}, Publisher: pub, Log: zerolog.Nop()}
+	rec := doSource(h, "did:dimo:flespi")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503, got %d %s", rec.Code, rec.Body)
+	}
+	if adm.deadline <= 0 || adm.deadline > AdmitTimeout {
+		t.Fatalf("admission deadline %s, want within AdmitTimeout %s", adm.deadline, AdmitTimeout)
 	}
 }

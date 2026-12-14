@@ -71,6 +71,8 @@ func fillRowArgs(dst []driver.Value, event *cloudevent.StoredEvent) error {
 	}
 
 	dst[0] = event.Subject
+	// Broken device clocks are clamped before the event reaches the writer (see
+	// sink.partitionSafeTime), against the WAL arrival time, so retries store the same value.
 	dst[1] = event.Time.UTC().Truncate(time.Millisecond)
 	dst[2] = event.Type
 	dst[3] = event.ID

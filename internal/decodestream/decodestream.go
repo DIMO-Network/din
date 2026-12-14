@@ -112,12 +112,20 @@ func New(cfg Config, js jetstream.JetStream, log zerolog.Logger) *Bridge {
 	return &Bridge{cfg: cfg, js: js, log: log.With().Str("component", "decodestream").Logger()}
 }
 
-// EnsureStreams provisions the decoded streams BYTE-COMPATIBLE with
-// vehicle-triggers-api's own provisioning (internal/nats/provision.go):
-// both sides CreateOrUpdateStream the same names, so any config drift
-// makes the stream definition flap on every alternating restart.
-func (b *Bridge) EnsureStreams(ctx context.Context) error {
-	for _, sc := range []jetstream.StreamConfig{
+// decodedDuplicateWindow pins the decoded streams' Nats-Msg-Id dedup horizon
+// EXPLICITLY. TRAP: a stream config with no Duplicates silently inherits the
+// server default min(2m, MaxAge) — the same 2m today, but any future MaxAge
+// drop below 2m would silently shrink the horizon the bridge's replay collapse
+// (publishJSONAsync's deterministic Nats-Msg-Id) depends on (scale review #16).
+// 2m equals the implicit value vehicle-triggers-api's own provisioning resolves
+// to, so pinning it stays byte-compatible (no config flap).
+const decodedDuplicateWindow = 2 * time.Minute
+
+// streamConfigs are the decoded-stream definitions EnsureStreams provisions.
+// Built by a pure method so tests can assert config invariants without a
+// server.
+func (b *Bridge) streamConfigs() []jetstream.StreamConfig {
+	return []jetstream.StreamConfig{
 		{
 			Name:        SignalsStreamName,
 			Subjects:    []string{signalSubjectPrefix + ".>"},
@@ -126,6 +134,7 @@ func (b *Bridge) EnsureStreams(ctx context.Context) error {
 			Discard:     jetstream.DiscardOld,
 			MaxAge:      24 * time.Hour,
 			MaxBytes:    b.cfg.SignalsMaxBytes,
+			Duplicates:  decodedDuplicateWindow,
 			Replicas:    b.cfg.Replicas,
 			Description: "DIMO vehicle signal telemetry",
 		},
@@ -137,10 +146,19 @@ func (b *Bridge) EnsureStreams(ctx context.Context) error {
 			Discard:     jetstream.DiscardOld,
 			MaxAge:      24 * time.Hour,
 			MaxBytes:    b.cfg.EventsMaxBytes,
+			Duplicates:  decodedDuplicateWindow,
 			Replicas:    b.cfg.Replicas,
 			Description: "DIMO vehicle events",
 		},
-	} {
+	}
+}
+
+// EnsureStreams provisions the decoded streams BYTE-COMPATIBLE with
+// vehicle-triggers-api's own provisioning (internal/nats/provision.go):
+// both sides CreateOrUpdateStream the same names, so any config drift
+// makes the stream definition flap on every alternating restart.
+func (b *Bridge) EnsureStreams(ctx context.Context) error {
+	for _, sc := range b.streamConfigs() {
 		if _, err := b.js.CreateOrUpdateStream(ctx, sc); err != nil {
 			return fmt.Errorf("creating %s stream: %w", sc.Name, err)
 		}
@@ -169,23 +187,19 @@ const (
 	maxDecodeFetchRetries   = 30
 	decodeFetchRetryBackoff = 2 * time.Second
 	// nakRedeliveryDelay spaces out the first redelivery after a publish failure so
-	// a persistent DIMO_SIGNALS/DIMO_EVENTS publish outage doesn't hot-loop; it
-	// matches the consumer's BackOff[0] (D4).
+	// a persistent DIMO_SIGNALS/DIMO_EVENTS publish outage doesn't hot-loop (D4).
+	// Deliberately SHORTER than the consumer's BackOff ladder: NakWithDelay
+	// overrides the ladder for that delivery, so a transient publish blip retries
+	// quickly, while ack-timeout redeliveries follow the (BackOff[0]==AckWait)
+	// escalation.
 	nakRedeliveryDelay = 15 * time.Second
 )
 
-func (b *Bridge) runPartition(ctx context.Context, partition, partitions int) error {
-	streamName := stream.StreamNameFor(partition, partitions)
-	raw, err := b.js.Stream(ctx, streamName)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", streamName, err)
-	}
-	durable := consumerName
-	if partitions > 1 {
-		durable = fmt.Sprintf("%s-p%03d", consumerName, partition)
-	}
-	// Filters match any partition suffix: type/subject tokens come first.
-	cons, err := raw.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+// consumerConfig is the durable pull-consumer config for one WAL partition.
+// Built by a pure function so the AckWait/BackOff invariant below is
+// unit-testable without a server.
+func consumerConfig(durable string) jetstream.ConsumerConfig {
+	return jetstream.ConsumerConfig{
 		Durable:   durable,
 		AckPolicy: jetstream.AckExplicitPolicy,
 		AckWait:   time.Minute,
@@ -198,12 +212,34 @@ func (b *Bridge) runPartition(ctx context.Context, partition, partitions int) er
 		// bytes are already in raw_events for parse-on-read recovery, so shedding a
 		// decoded republish loses only a trigger notification, not data.
 		MaxDeliver: 100,
-		BackOff:    []time.Duration{15 * time.Second, time.Minute, 5 * time.Minute},
+		// TRAP: nats-server silently overwrites AckWait with BackOff[0] whenever
+		// BackOff is non-empty (server/consumer.go, non-pedantic and unlogged), so
+		// the first rung IS the effective ack deadline. It must equal AckWait —
+		// the same deliberate BackOff[0]==ackWait pairing the sink consumer uses
+		// (cmd/din/main.go) — with the rest of the ladder rising from there. The
+		// old first rung of 15s silently cut the ack budget to a quarter of the
+		// AckWait the Fetch(500) batch loop reasons about, redelivering mid-batch
+		// under load and burning MaxDeliver attempts early (scale review #1).
+		BackOff: []time.Duration{time.Minute, 5 * time.Minute, 10 * time.Minute},
+		// Filters match any partition suffix: type/subject tokens come first.
 		FilterSubjects: []string{
 			stream.SubjectFilterForType(cloudevent.TypeStatus),
 			stream.SubjectFilterForType(cloudevent.TypeEvents),
 		},
-	})
+	}
+}
+
+func (b *Bridge) runPartition(ctx context.Context, partition, partitions int) error {
+	streamName := stream.StreamNameFor(partition, partitions)
+	raw, err := b.js.Stream(ctx, streamName)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", streamName, err)
+	}
+	durable := consumerName
+	if partitions > 1 {
+		durable = fmt.Sprintf("%s-p%03d", consumerName, partition)
+	}
+	cons, err := raw.CreateOrUpdateConsumer(ctx, consumerConfig(durable))
 	if err != nil {
 		return fmt.Errorf("creating %s consumer: %w", durable, err)
 	}

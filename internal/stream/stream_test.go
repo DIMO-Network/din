@@ -1,6 +1,7 @@
 package stream_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"github.com/DIMO-Network/din/internal/natsembed"
 	"github.com/DIMO-Network/din/internal/stream"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +55,7 @@ func TestEnsureStream_CreatesAndIsIdempotent(t *testing.T) {
 	js := newJetStream(t)
 	ctx := context.Background()
 
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 	require.Len(t, streams, 1)
 	info, err := streams[0].Info(ctx)
@@ -63,7 +65,7 @@ func TestEnsureStream_CreatesAndIsIdempotent(t *testing.T) {
 	assert.Equal(t, 48*time.Hour, info.Config.MaxAge)
 	assert.Equal(t, 2*time.Minute, info.Config.Duplicates)
 
-	_, err = stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	_, err = stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err, "EnsureStream must be idempotent")
 }
 
@@ -72,7 +74,7 @@ func TestPublisher_PublishAndConsume(t *testing.T) {
 	js := newJetStream(t)
 	ctx := context.Background()
 
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 
 	pub := stream.NewPublisher(js, 1)
@@ -99,7 +101,7 @@ func TestPublisher_DuplicateMsgIDCollapses(t *testing.T) {
 	js := newJetStream(t)
 	ctx := context.Background()
 
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 
 	pub := stream.NewPublisher(js, 1)
@@ -117,7 +119,7 @@ func TestPublisher_VoidsIDHeader(t *testing.T) {
 	js := newJetStream(t)
 	ctx := context.Background()
 
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 
 	pub := stream.NewPublisher(js, 1)
@@ -148,7 +150,7 @@ func TestPartitionedStreams_RouteBySubjectHash(t *testing.T) {
 
 	cfg := stream.DefaultConfig()
 	cfg.Partitions = 4
-	streams, err := stream.EnsureStreams(ctx, js, cfg)
+	streams, err := stream.EnsureStreams(ctx, js, cfg, zerolog.Nop())
 	require.NoError(t, err)
 	require.Len(t, streams, 4)
 
@@ -204,7 +206,7 @@ func TestEnsureStreams_WALRejectsNewWhenFull(t *testing.T) {
 
 	cfg := stream.DefaultConfig()
 	cfg.MaxBytes = 1024 // tiny backstop
-	streams, err := stream.EnsureStreams(ctx, js, cfg)
+	streams, err := stream.EnsureStreams(ctx, js, cfg, zerolog.Nop())
 	require.NoError(t, err)
 	info, err := streams[0].Info(ctx)
 	require.NoError(t, err)
@@ -227,6 +229,31 @@ func TestEnsureStreams_WALRejectsNewWhenFull(t *testing.T) {
 	require.EqualValues(t, 1, info.State.FirstSeq, "oldest WAL message survives — DiscardOld would have dropped it")
 }
 
+// A WAL provisioned with MaxBytes=0 has NO DiscardNew backstop: backpressure
+// (503 + Retry-After) only engages when the file store's disk fills — the
+// intended MaxBytes trigger never fires (scale review #21). Provisioning must
+// say so loudly; a bounded WAL must stay quiet.
+func TestEnsureStreams_WarnsWhenMaxBytesUnbounded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var buf bytes.Buffer
+	log := zerolog.New(&buf)
+
+	_, err := stream.EnsureStreams(ctx, newJetStream(t), stream.DefaultConfig(), log) // MaxBytes = 0
+	require.NoError(t, err)
+	require.Contains(t, buf.String(), "DiscardNew backpressure disabled",
+		"an unbounded WAL must warn loudly at provisioning time")
+
+	buf.Reset()
+	bounded := stream.DefaultConfig()
+	bounded.MaxBytes = 10 << 30
+	_, err = stream.EnsureStreams(ctx, newJetStream(t), bounded, log)
+	require.NoError(t, err)
+	require.NotContains(t, buf.String(), "DiscardNew backpressure disabled",
+		"a bounded WAL must not cry wolf")
+}
+
 // TestEnsureStreams_RefusesStaleLayout pins the rescale guard: leftover
 // streams from a different NATS_STREAM_PARTITIONS layout must fail boot with
 // an actionable error (drain + delete per docs/wal-partition-rescale.md), not
@@ -237,13 +264,13 @@ func TestEnsureStreams_RefusesStaleLayout(t *testing.T) {
 	ctx := context.Background()
 
 	// Old single-stream layout exists (broad subject)…
-	_, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	_, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err)
 
 	// …growing to 2 partitions must refuse, naming the stale stream.
 	grown := stream.DefaultConfig()
 	grown.Partitions = 2
-	_, err = stream.EnsureStreams(ctx, js, grown)
+	_, err = stream.EnsureStreams(ctx, js, grown, zerolog.Nop())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "INGEST_RAW", "error names the stale stream")
 	require.Contains(t, err.Error(), "wal-partition-rescale", "error points at the runbook")
@@ -251,9 +278,9 @@ func TestEnsureStreams_RefusesStaleLayout(t *testing.T) {
 	// Fresh server: 2-partition layout, then shrinking to 1 must refuse too
 	// (INGEST_RAW_P001's backlog would be stranded).
 	js2 := newJetStream(t)
-	_, err = stream.EnsureStreams(ctx, js2, grown)
+	_, err = stream.EnsureStreams(ctx, js2, grown, zerolog.Nop())
 	require.NoError(t, err)
-	_, err = stream.EnsureStreams(ctx, js2, stream.DefaultConfig())
+	_, err = stream.EnsureStreams(ctx, js2, stream.DefaultConfig(), zerolog.Nop())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "INGEST_RAW_P00", "error names the stranded partition stream")
 }

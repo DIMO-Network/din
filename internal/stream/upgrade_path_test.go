@@ -8,6 +8,7 @@ import (
 	"github.com/DIMO-Network/din/internal/natsembed"
 	"github.com/DIMO-Network/din/internal/stream"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +41,7 @@ func TestEnsureStreams_UpgradesExistingStreamToDiscardNew(t *testing.T) {
 	require.NoError(t, err)
 
 	// New binary boots: CreateOrUpdateStream must UPDATE in place.
-	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig())
+	streams, err := stream.EnsureStreams(ctx, js, stream.DefaultConfig(), zerolog.Nop())
 	require.NoError(t, err, "upgrade of an existing DiscardOld stream must succeed in place")
 	info, err := streams[0].Info(ctx)
 	require.NoError(t, err)

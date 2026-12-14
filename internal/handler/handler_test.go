@@ -3,12 +3,14 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/DIMO-Network/cloudevent"
+	"github.com/DIMO-Network/din/internal/attest"
 	"github.com/DIMO-Network/din/internal/convert"
 	"github.com/DIMO-Network/din/internal/server"
 	"github.com/DIMO-Network/din/internal/stream"
@@ -150,6 +152,23 @@ func TestConnection_PublishErrorMapping(t *testing.T) {
 				t.Fatalf("status: want %d, got %d", tc.want, rec.Code)
 			}
 		})
+	}
+}
+
+// A saturated ERC-1271 concurrency cap (attest.ErrUnavailable) is retryable
+// capacity shedding — it must map to 503+Retry-After exactly like a publish
+// stall, so callers back off and re-post instead of treating it as a hard
+// failure (scale review #3).
+func TestWriteError_AttestUnavailableIs503(t *testing.T) {
+	h := &Handlers{Log: zerolog.Nop()}
+	rec := httptest.NewRecorder()
+	// Wrapped the way Parse surfaces it, so the errors.Is chain is exercised.
+	h.writeError(rec, fmt.Errorf("failed to check message signature: %w", attest.ErrUnavailable))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status: want 503, got %d", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("a retryable 503 must carry Retry-After")
 	}
 }
 

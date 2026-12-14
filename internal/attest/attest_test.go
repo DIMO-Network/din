@@ -20,7 +20,7 @@ import (
 )
 
 func newTestVerifier() *Verifier {
-	return NewVerifierWithBackend(nil, zerolog.Nop())
+	return NewVerifierWithBackend(nil, 0, zerolog.Nop())
 }
 
 // TestVerifySignature_DataBase64HashesWireBytes pins that a data_base64 payload

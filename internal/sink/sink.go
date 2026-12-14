@@ -455,15 +455,19 @@ func (s *Sink) add(msg jetstream.Msg) {
 	if meta, err := msg.Metadata(); err != nil {
 		// Don't let a metadata failure silently blind the duplicate-volume SLO —
 		// metadata is least available exactly when the broker is stressed and
-		// redelivery is most likely.
+		// redelivery is most likely. Without the arrival time the broken-clock
+		// clamp is skipped too: an unclamped row beats a nondeterministic one.
 		s.log.Debug().Err(err).Msg("redelivery metadata unavailable; duplicate-volume metric may undercount")
-	} else if meta.NumDelivered > 1 {
-		redeliveries.Inc()
-		// Debug, not a label: the DinSinkRedeliveriesHigh alert says redeliveries are
-		// happening, but only this names which subject flaps. Debug keeps it off the hot
-		// path by default (no storm) and out of metric cardinality, available on demand.
-		s.log.Debug().Str("subject", msg.Subject()).Uint64("delivery", meta.NumDelivered).
-			Msg("redelivered message")
+	} else {
+		clampBrokenClock(&event, meta.Timestamp.UTC())
+		if meta.NumDelivered > 1 {
+			redeliveries.Inc()
+			// Debug, not a label: the DinSinkRedeliveriesHigh alert says redeliveries are
+			// happening, but only this names which subject flaps. Debug keeps it off the hot
+			// path by default (no storm) and out of metric cardinality, available on demand.
+			s.log.Debug().Str("subject", msg.Subject()).Uint64("delivery", meta.NumDelivered).
+				Msg("redelivered message")
+		}
 	}
 
 	if s.buffer == nil {

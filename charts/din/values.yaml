@@ -35,9 +35,16 @@ env:
   NATS_MODE: external
   NATS_URL: nats://nats-dev:4222
   NATS_REPLICAS: '1'
-  # Per-partition WAL size backstop (bytes); 0 = unlimited (MaxAge 48h still applies).
-  # Set to bound disk use if the sink stalls for a long time. Size to the NATS volume / N partitions.
-  NATS_STREAM_MAX_BYTES: '0'
+  # Per-partition WAL size backstop (bytes); when hit, DiscardNew rejects publishes
+  # (503 + Retry-After, devices retry) instead of filling the disk. Default 10 GiB;
+  # prod overrides to 100 GiB (values-prod.yaml). '0' disables the backstop entirely —
+  # backpressure then only engages at disk-full (din warns loudly at boot).
+  # Size to the NATS volume / N partitions.
+  # UPGRADE NOTE: on an EXISTING deploy whose stream already holds more than this
+  # cap, applying it flips every publish to an immediate 503 backpressure until
+  # the sink drains the backlog below the cap — DiscardNew deletes nothing. If
+  # the backlog may exceed 10 GiB, set the prod overlay value BEFORE upgrading.
+  NATS_STREAM_MAX_BYTES: '10737418240'
   DECODESTREAM_ENABLED: 'true'
   FINGERPRINT_VALIDATION: 'true'
   ALLOWABLE_TIME_SKEW: 5m

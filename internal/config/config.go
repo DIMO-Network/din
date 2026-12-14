@@ -65,6 +65,12 @@ type Settings struct {
 	AftermarketNFTAddress common.Address
 	SyntheticNFTAddress   common.Address
 	RPCURL                string // for ERC-1271 attestation checks
+	// AttestRPCMaxConcurrent caps concurrent ERC-1271 eth_calls against RPC_URL.
+	// The call target (event.Source) is caller-controlled, so without a cap a
+	// spray of distinct sources opens one synchronous RPC round-trip each —
+	// unbounded fan-out into a single upstream (scale review #3). Requests shed
+	// past the cap get a retryable 503. 0 takes the attest package default (16).
+	AttestRPCMaxConcurrent int // ATTEST_RPC_MAX_CONCURRENT
 
 	// NATS.
 	NATSMode     string // embedded | external
@@ -78,6 +84,13 @@ type Settings struct {
 	// hard backstop so a prolonged sink stall can't grow the WAL without bound
 	// before MaxAge (48h) reclaims it. 0 (default) = unlimited.
 	NATSStreamMaxBytes int64
+	// NATSDuplicateWindow is the INGEST_RAW Nats-Msg-Id dedup horizon (default
+	// 2m). It must EXCEED the slowest device's retry backoff after an
+	// unobserved publish success — a retry landing outside the window dedups
+	// nowhere: duplicate raw lake row AND duplicate decoded signal to
+	// vehicle-triggers (scale review #16). Raise it together with any device
+	// backoff-ladder change; the cost is JetStream's per-stream dedup state.
+	NATSDuplicateWindow time.Duration // NATS_DUPLICATE_WINDOW
 	// SignalsMaxBytes / EventsMaxBytes are the on-disk backstops for the decoded
 	// DIMO_SIGNALS / DIMO_EVENTS streams. 0 (default) keeps the prod-sized caps
 	// that match vehicle-triggers-api; lower them on small nodes whose JetStream
@@ -272,6 +285,12 @@ func Load() (Settings, error) {
 	}
 	s.RateLimitBurst = int(burst)
 
+	attestRPC, err := envUint("ATTEST_RPC_MAX_CONCURRENT", 16)
+	if err != nil {
+		return s, err
+	}
+	s.AttestRPCMaxConcurrent = int(attestRPC)
+
 	replicas, err := envUint("NATS_REPLICAS", 1)
 	if err != nil {
 		return s, err
@@ -292,6 +311,19 @@ func Load() (Settings, error) {
 		return s, err
 	}
 	s.NATSStreamMaxBytes = int64(maxBytes)
+
+	if s.NATSDuplicateWindow, err = envDuration("NATS_DUPLICATE_WINDOW", 2*time.Minute); err != nil {
+		return s, err
+	}
+	// The window must fit inside the stream it configures: nats-server
+	// hard-rejects a stream whose Duplicates exceeds its MaxAge — 48h for
+	// INGEST_RAW (stream.DefaultConfig) — at provisioning, which would
+	// CrashLoop the pod instead of failing here with a nameable cause. Zero
+	// or negative would ask for no dedup at all, silently defeating the
+	// Nats-Msg-Id retry collapse the window exists for.
+	if s.NATSDuplicateWindow <= 0 || s.NATSDuplicateWindow > 48*time.Hour {
+		return s, fmt.Errorf("NATS_DUPLICATE_WINDOW must be >0 and at most 48h (the INGEST_RAW MaxAge — nats-server rejects a dedup window longer than the stream's retention), got %s", s.NATSDuplicateWindow)
+	}
 
 	signalsMax, err := envUint("SIGNALS_MAX_BYTES", 0)
 	if err != nil {

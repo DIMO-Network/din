@@ -133,8 +133,9 @@ func (l *Lake) collectFilePaths(ctx context.Context, table string, out map[strin
 
 // RewriteTables rewrites every listed table that exists, with a zero delete
 // threshold, so merge-on-read delete files are folded into fresh data files.
-// It returns the (sorted) absolute paths of the data and delete files the
-// rewrite replaced: those still hold the erased bytes until FilesReleased says
+// It returns the (sorted, deduplicated) absolute paths of the data and delete
+// files the rewrite replaced, plus every file already ended or scheduled for
+// deletion: those can still hold erased bytes until FilesReleased says
 // otherwise. A mixed-partition-path refusal is returned as ErrMixedPartitionPaths.
 func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, error) {
 	var existing []string
@@ -199,6 +200,20 @@ func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, er
 	for _, p := range ended {
 		set[p] = struct{}{}
 	}
+	// Files snapshot expiry already scheduled for deletion are gone from the
+	// file tables but stay on disk until cleanup: e.g. a file the DELETE ended
+	// whole, expired before dq finished. Queried after the ended files, so a
+	// file expired between the two queries is still caught.
+	scheduled, err := l.scheduledFilePaths(ctx)
+	if err != nil {
+		if rewriteErr != nil {
+			return nil, rewriteErr
+		}
+		return nil, fmt.Errorf("erase list scheduled files: %w", err)
+	}
+	for _, p := range scheduled {
+		set[p] = struct{}{}
+	}
 	replaced := make([]string, 0, len(set))
 	for p := range set {
 		replaced = append(replaced, p)
@@ -210,9 +225,8 @@ func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, er
 // endedFilePaths returns the absolute paths of the tables' data and delete
 // files whose end_snapshot is set (superseded but not yet cleaned up).
 func (l *Lake) endedFilePaths(ctx context.Context, tables []string) ([]string, error) {
-	var dataPath string
-	if err := l.db.QueryRowContext(ctx,
-		`SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'data_path'`).Scan(&dataPath); err != nil {
+	dataPath, err := l.catalogDataPath(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var out []string
@@ -235,6 +249,41 @@ func (l *Lake) endedFilePaths(ctx context.Context, tables []string) ([]string, e
 		}
 	}
 	return out, nil
+}
+
+// scheduledFilePaths returns the absolute paths of the files in
+// ducklake_files_scheduled_for_deletion (expired, not yet cleaned up). That
+// table has no table id, so it returns every scheduled file, which can only
+// make physical done later, never earlier: each is deleted at the next cleanup
+// past the grace. Its relative paths are relative to data_path itself.
+func (l *Lake) scheduledFilePaths(ctx context.Context) ([]string, error) {
+	dataPath, err := l.catalogDataPath(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := l.db.QueryContext(ctx,
+		`SELECT path, path_is_relative FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck
+	var out []string
+	for rows.Next() {
+		var p string
+		var rel bool
+		if err := rows.Scan(&p, &rel); err != nil {
+			return nil, err
+		}
+		out = append(out, catalogFilePath(dataPath, "", true, "", true, p, rel))
+	}
+	return out, rows.Err()
+}
+
+func (l *Lake) catalogDataPath(ctx context.Context) (string, error) {
+	var dataPath string
+	err := l.db.QueryRowContext(ctx,
+		`SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'data_path'`).Scan(&dataPath)
+	return dataPath, err
 }
 
 func scanEndedPaths(rows *sql.Rows, dataPath string) ([]string, error) {

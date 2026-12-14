@@ -396,3 +396,39 @@ func TestFilesReleased_LargePathList(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, released)
 }
+
+// TestRewriteTables_TracksScheduledFiles: a file the DELETE ended whole and
+// snapshot expiry already scheduled for deletion is gone from the file tables
+// but still on disk. RewriteTables must report it, so FilesReleased waits for
+// cleanup.
+func TestRewriteTables_TracksScheduledFiles(t *testing.T) {
+	t.Parallel()
+	l, dataPath := openTestLake(t)
+	ctx := context.Background()
+	var own []cloudevent.StoredEvent
+	for i := range 300 {
+		own = append(own, testEvent(fmt.Sprintf("own%d", i), "dimo.status", eraseS, eraseT.Add(time.Hour)))
+	}
+	writeErase(t, l, own...)
+	from := eraseT
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	require.EqualValues(t, 300, n)
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: time.Hour}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	require.Equal(t, 300, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)), "scheduled file still on disk")
+
+	replaced, err := l.RewriteTables(ctx, EraseTables)
+	require.NoError(t, err)
+	assert.Equal(t, 300, subjectRowsInParquet(t, l, eraseS, replaced), "replaced holds the scheduled file, as an absolute path")
+	released, err := l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.False(t, released, "scheduled but not cleaned up")
+
+	m = NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.True(t, released)
+	assert.Zero(t, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)))
+}

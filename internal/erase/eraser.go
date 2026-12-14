@@ -91,14 +91,6 @@ func (e *Eraser) Run(ctx context.Context) error {
 	}
 }
 
-// tickRewrite is one tick's shared rewrite: every car whose rows were deleted
-// before the tick began is covered by a rewrite run during it.
-type tickRewrite struct {
-	ran      bool
-	replaced []string
-	err      error
-}
-
 func (e *Eraser) tick(ctx context.Context) {
 	if e.feed != nil {
 		added, err := e.feed.Poll(ctx)
@@ -116,14 +108,13 @@ func (e *Eraser) tick(ctx context.Context) {
 		}
 		return
 	}
-	shared := &tickRewrite{}
 	open := 0
 	var oldest time.Time
 	for _, x := range pending {
 		if ctx.Err() != nil {
 			return
 		}
-		x, err := e.step(ctx, x, shared)
+		x, err := e.Step(ctx, x)
 		if err != nil && ctx.Err() == nil {
 			e.log.Error().Err(err).Str("subject", x.Subject).Msg("erase: step failed; retrying next tick")
 		}
@@ -146,11 +137,7 @@ func (e *Eraser) tick(ctx context.Context) {
 // stage it stops there, still saving the stages already done, counts the
 // failure under that stage, and returns the error; the next Step resumes.
 func (e *Eraser) Step(ctx context.Context, x Erasure) (Erasure, error) {
-	return e.step(ctx, x, nil)
-}
-
-func (e *Eraser) step(ctx context.Context, x Erasure, shared *tickRewrite) (Erasure, error) {
-	stage, err := e.advance(ctx, &x, shared)
+	stage, err := e.advance(ctx, &x)
 	if err != nil {
 		err = fmt.Errorf("%s: %w", stage, err)
 		if ctx.Err() == nil {
@@ -168,11 +155,8 @@ func (e *Eraser) step(ctx context.Context, x Erasure, shared *tickRewrite) (Eras
 
 // advance runs the stages not yet done, in order, each guarded by its
 // timestamp. It returns the failing stage's label with its error.
-func (e *Eraser) advance(ctx context.Context, x *Erasure, shared *tickRewrite) (string, error) {
+func (e *Eraser) advance(ctx context.Context, x *Erasure) (string, error) {
 	log := e.log.With().Str("subject", x.Subject).Logger()
-	// Rows deleted before this Step began were deleted before the tick's shared
-	// rewrite ran, so only such a car may reuse it.
-	deletedBeforeStep := x.LakeDoneAt != nil
 
 	if x.WALDoneAt == nil {
 		purged, err := e.purgeWAL(ctx, x.Subject)
@@ -222,7 +206,12 @@ func (e *Eraser) advance(ctx context.Context, x *Erasure, shared *tickRewrite) (
 		if !done {
 			return "", nil
 		}
-		replaced, rerr := e.rewrite(ctx, shared, deletedBeforeStep)
+		// Each car runs its own rewrite, right after its own dq read: a rewrite
+		// that started earlier (another car's) predates dq's deletes for this
+		// car, so its replaced set would miss them. A second rewrite in a tick
+		// finds little to do, and RewriteTables' ended-file union still covers
+		// what an earlier one replaced.
+		replaced, rerr := e.lake.RewriteTables(ctx, lake.EraseTables)
 		// Kept even when the rewrite failed part-way: the tables that did commit
 		// replaced files that still hold the erased bytes.
 		if len(replaced) > 0 {
@@ -289,20 +278,6 @@ func (e *Eraser) lakePass(ctx context.Context, x Erasure) (int, int64, error) {
 		return len(keys), n, fmt.Errorf("delete rows: %w", err)
 	}
 	return len(keys), n, nil
-}
-
-// rewrite runs RewriteTables over lake.EraseTables, or reuses the tick's run
-// for a car whose rows were deleted before the tick began. A failed shared run
-// is not retried within the tick.
-func (e *Eraser) rewrite(ctx context.Context, shared *tickRewrite, deletedBeforeStep bool) ([]string, error) {
-	if shared == nil || !deletedBeforeStep {
-		return e.lake.RewriteTables(ctx, lake.EraseTables)
-	}
-	if !shared.ran {
-		shared.replaced, shared.err = e.lake.RewriteTables(ctx, lake.EraseTables)
-		shared.ran = true
-	}
-	return shared.replaced, shared.err
 }
 
 // save upserts x; once x is physically done its file rows go in the same meta

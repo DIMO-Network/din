@@ -134,20 +134,72 @@ spec:
               pod's CPU/memory sizing.
     - name: din-erasure
       rules:
+        # Fast stages: the raw rows of a confirmed hard delete should be gone
+        # (lake_done_at) about ERASE_SETTLE after confirmation. The gauge also
+        # counts an erasure whose rows reappeared after lake_done_at (late sink
+        # commits) and could not be deleted again on the last tick.
         - alert: DinErasureStalled
-          expr: din_erase_oldest_pending_seconds > 7200 and din_erase_pending > 0
+          expr: din_erase_oldest_unsettled_seconds > {{ .Values.prometheusRule.erasureUnsettledSeconds }}
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: a hard-delete erasure has been pending for over 2h
+            summary: a hard-deleted car's raw rows are not verified gone {{ div .Values.prometheusRule.erasureUnsettledSeconds 60 }}m after confirmation
             description: >-
-              A car's hard delete was confirmed but its erasure (WAL purge, blob
-              and row deletes, settle pass, rewrite) has not completed. The
-              eraser retries every tick, so a stall means a step keeps failing:
-              check din_erase_step_errors_total and the maintenance pod logs
-              (component=eraser), the blob bucket delete permission, and dq's
-              progress (rewrite waits for dq's done_at).
+              A car's hard delete was confirmed but its raw rows, blobs or WAL
+              messages are not verified gone (no lake_done_at, or rows that
+              landed after it keep failing the re-delete). The eraser retries
+              every tick, so a step keeps failing: check
+              din_erase_step_errors_total (wal, lake_first, lake_settle,
+              lake_recheck), the maintenance pod logs (component=eraser) and the
+              blob bucket delete permission.
+{{- /*
+  Physical done waits for LAKE_SNAPSHOT_RETENTION after the rewrite, then
+  LAKE_CLEANUP_GRACE and a maintenance cycle, so din_erase_oldest_pending_seconds
+  is normally above retention. The threshold is derived from env (Go duration
+  strings, parsed with dateModify) plus a margin for the settle pass, dq and
+  maintenance cycles: 72h + 30m + 8h = 80.5h with the defaults.
+*/}}
+{{- $epoch := toDate "2006-01-02T15:04:05Z07:00" "1970-01-01T00:00:00Z" }}
+{{- $retentionEnv := toString (.Values.env.LAKE_SNAPSHOT_RETENTION | default "72h") }}
+{{- $retention := dateModify $retentionEnv $epoch | unixEpoch | atoi }}
+{{- if le $retention 0 }}
+{{- fail (printf "env.LAKE_SNAPSHOT_RETENTION %q must be a positive Go duration (DinErasurePhysicalOverdue derives from it)" $retentionEnv) }}
+{{- end }}
+{{- $grace := max 0 (dateModify (toString (.Values.env.LAKE_CLEANUP_GRACE | default "30m")) $epoch | unixEpoch | atoi) }}
+{{- $physical := add $retention $grace .Values.prometheusRule.erasurePhysicalMarginSeconds }}
+        - alert: DinErasurePhysicalOverdue
+          expr: din_erase_oldest_pending_seconds > {{ $physical }}
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: a hard-deleted car's files are not physically erased past snapshot retention
+            description: >-
+              An erasure has no physical_done_at more than LAKE_SNAPSHOT_RETENTION
+              + LAKE_CLEANUP_GRACE + margin ({{ $physical }}s) after confirmation:
+              the files its rewrite replaced still hold erased bytes. Causes: dq
+              has not recorded done (DQErasureStalled), the rewrite keeps failing
+              (din_erase_step_errors_total{step="rewrite"}), snapshot expiry or
+              cleanup is stalled (DinMaintenance* alerts, the consumer floor), or
+              rows that landed after the rewrite restarted the retention clock
+              (din_erase_late_rows_total).
+        # A failing export feed holds the cursor, so every later hard delete
+        # waits behind it and din_erase_pending stays 0: alert on the errors.
+        - alert: DinErasureFeedFailing
+          expr: increase(din_erase_step_errors_total{step=~"poll|pending"}[15m]) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: the erasure feed has been failing for over 1h; hard deletes are not being picked up
+            description: >-
+              din cannot read did-directory's /export feed, confirm a tombstone
+              against /control, or read meta.din_erasures. The cursor holds at the
+              failing line, so no later hard delete is recorded or erased. Check
+              the maintenance pod logs (component=eraser, "export poll failed"):
+              a /control that never catches up with the export, a malformed
+              export line, ERASE_DIRECTORY_URL reachability, or the catalog.
     - name: din-ingest
       rules:
         - alert: DinSinkPoisonRows

@@ -52,7 +52,8 @@ env:
   # Erasure on hard delete. Empty = off. Set to the did-directory base URL to turn it on
   # in the maintenance process (and the in-process maintainer on single-node). Needs
   # NATS_MODE=external and s3:DeleteObject on the blob bucket. ERASE_SETTLE (default 10m)
-  # must be >= SINK_MAX_AGE_HARD + 3m.
+  # must be >= SINK_MAX_AGE_HARD + the sink flush timeout min(5m, SINK_MAX_AGE_HARD+2m),
+  # and >= SINK_MAX_AGE_HARD + 3m: 10m at SINK_MAX_AGE_HARD=5m.
   ERASE_DIRECTORY_URL: ''
   BLOB_PREFIX: cloudevent/blobs/
   # BLOB_ENCRYPTION_KEY (base64 of 32 bytes, AES-256) seals externalized blob
@@ -276,3 +277,10 @@ prometheusRule:
   # a well-compacted table stays far below this; the alert only fires above the
   # floor AND while still net-growing. Tune with LAKE_TARGET_FILE_SIZE / ingest rate.
   dataFilesBacklogThreshold: 20000
+  # Erasure alerts (ERASE_DIRECTORY_URL set). DinErasureStalled: raw rows of a confirmed
+  # hard delete still not verified gone this long after confirmation (the settle pass
+  # normally ends about ERASE_SETTLE after it).
+  erasureUnsettledSeconds: 7200 # 2h
+  # DinErasurePhysicalOverdue fires at env.LAKE_SNAPSHOT_RETENTION + env.LAKE_CLEANUP_GRACE
+  # + this margin (settle pass, dq, rewrite, maintenance cycles): 80.5h with the defaults.
+  erasurePhysicalMarginSeconds: 28800 # 8h

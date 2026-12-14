@@ -73,7 +73,7 @@ func TestEraseRows_FromBound(t *testing.T) {
 	ctx := context.Background()
 	seedErase(t, l)
 	from := eraseT
-	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, n)
 	assert.Equal(t, []string{"s-1"}, subjectIDs(t, l, eraseS))
@@ -84,7 +84,7 @@ func TestEraseRows_NilFromDeletesAll(t *testing.T) {
 	t.Parallel()
 	l, _ := openTestLake(t)
 	seedErase(t, l)
-	n, err := l.DeleteSubjectRows(context.Background(), eraseS, nil)
+	n, err := l.DeleteSubjectRows(context.Background(), eraseS, nil, nil)
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, n)
 	assert.Empty(t, subjectIDs(t, l, eraseS))
@@ -109,6 +109,65 @@ func TestEraseBlobKeys(t *testing.T) {
 	assert.Equal(t, []string{"k1", "k2"}, all)
 }
 
+// TestEraseRows_OnlyCollectedKeys: a keyed row that commits between the key
+// read and the DELETE keeps its row (so its blob is still referenced and found
+// by the next pass) instead of losing the row and orphaning the blob.
+func TestEraseRows_OnlyCollectedKeys(t *testing.T) {
+	t.Parallel()
+	for name, inline := range map[string]bool{"file-backed": false, "inlined": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l, _ := openTestLake(t)
+			ctx := context.Background()
+			from := eraseT
+			pad := func(prefix string) []cloudevent.StoredEvent {
+				if inline {
+					return nil
+				}
+				var evs []cloudevent.StoredEvent
+				for i := range 300 {
+					evs = append(evs, testEvent(fmt.Sprintf("%s%d", prefix, i), "dimo.status", "did:dimo:pad", eraseT))
+				}
+				return evs
+			}
+			writeErase(t, l, append(pad("pa"),
+				keyed(testEvent("k1a", "dimo.status", eraseS, eraseT.Add(time.Hour)), "k1"),
+				keyed(testEvent("k1b", "dimo.status", eraseS, eraseT.Add(2*time.Hour)), "k1"),
+				testEvent("plain", "dimo.status", eraseS, eraseT.Add(time.Hour)),
+				keyed(testEvent("before", "dimo.status", eraseS, eraseT.Add(-time.Hour)), "k0"),
+				keyed(testEvent("other", "dimo.status", eraseR, eraseT.Add(time.Hour)), "kr"),
+			)...)
+
+			keys, err := l.EraseBlobKeys(ctx, eraseS, &from)
+			require.NoError(t, err)
+			require.Equal(t, []string{"k1"}, keys)
+			// The sink commits a new keyed row after the key read.
+			writeErase(t, l, append(pad("pb"),
+				keyed(testEvent("late", "dimo.status", eraseS, eraseT.Add(3*time.Hour)), "k9"))...)
+
+			n, err := l.DeleteSubjectRows(ctx, eraseS, &from, keys)
+			require.NoError(t, err)
+			assert.EqualValues(t, 3, n, "the two k1 rows and the keyless row")
+			assert.Equal(t, []string{"before", "late"}, subjectIDs(t, l, eraseS), "the uncollected k9 row survives")
+			assert.Equal(t, []string{"other"}, subjectIDs(t, l, eraseR))
+			left, err := l.CountSubjectRows(ctx, eraseS, &from)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, left, "the recount sees it, so the pass is not done")
+
+			keys, err = l.EraseBlobKeys(ctx, eraseS, &from)
+			require.NoError(t, err)
+			require.Equal(t, []string{"k9"}, keys, "the next pass collects its key")
+			n, err = l.DeleteSubjectRows(ctx, eraseS, &from, keys)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, n)
+			assert.Equal(t, []string{"before"}, subjectIDs(t, l, eraseS))
+			left, err = l.CountSubjectRows(ctx, eraseS, &from)
+			require.NoError(t, err)
+			assert.Zero(t, left)
+		})
+	}
+}
+
 func TestEraseRows_RecountsBeforeDone(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -121,7 +180,7 @@ func TestEraseRows_RecountsBeforeDone(t *testing.T) {
 		n, err := l.CountSubjectRows(ctx, eraseS, &from)
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, n)
-		_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+		_, err = l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 		require.NoError(t, err)
 		n, err = l.CountSubjectRows(ctx, eraseS, &from)
 		require.NoError(t, err)
@@ -135,7 +194,7 @@ func TestEraseRows_RecountsBeforeDone(t *testing.T) {
 		n, err := l.CountSubjectRows(ctx, eraseS, &from)
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, n)
-		_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+		_, err = l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 		require.NoError(t, err)
 		n, err = l.CountSubjectRows(ctx, eraseS, &from)
 		require.NoError(t, err)
@@ -172,7 +231,7 @@ func TestRewriteTables_ReclaimsDeletes(t *testing.T) {
 	seedErase(t, l)
 	seedMoreSubjectRows(t, l)
 	from := eraseT
-	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	_, err := l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	require.Positive(t, deleteFiles(t, l), "delete must leave a merge-on-read delete file")
 
@@ -201,7 +260,7 @@ func TestFilesReleased(t *testing.T) {
 	seedErase(t, l)
 	seedMoreSubjectRows(t, l)
 	from := eraseT
-	_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+	_, err = l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
 	require.NoError(t, err)
@@ -285,7 +344,7 @@ func TestFilesReleased_WholeFileDrop(t *testing.T) {
 	require.Equal(t, 300, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)))
 
 	from := eraseT
-	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 300, n)
 	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
@@ -326,7 +385,7 @@ func TestDeletedInlinedRows(t *testing.T) {
 	assert.Zero(t, n, "nothing deleted yet")
 
 	from := eraseT
-	_, err = l.DeleteSubjectRows(ctx, eraseS, &from)
+	_, err = l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	n, err = l.DeletedInlinedRows(ctx, eraseS)
 	require.NoError(t, err)
@@ -368,7 +427,7 @@ func TestFilesReleased_LargePathList(t *testing.T) {
 	seedErase(t, l)
 	seedMoreSubjectRows(t, l)
 	from := eraseT
-	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	_, err := l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
 	require.NoError(t, err)
@@ -411,7 +470,7 @@ func TestRewriteTables_TracksScheduledFiles(t *testing.T) {
 	}
 	writeErase(t, l, own...)
 	from := eraseT
-	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 300, n)
 	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: time.Hour}, zerolog.Nop())

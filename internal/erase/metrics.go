@@ -13,9 +13,12 @@ const (
 	stepWAL        = "wal"
 	stepLakeFirst  = "lake_first"
 	stepLakeSettle = "lake_settle"
-	stepRewrite    = "rewrite"
-	stepPhysical   = "physical"
-	stepSave       = "save"
+	// stepLakeRecheck: the recount (and re-delete) of raw rows after
+	// lake_done_at.
+	stepLakeRecheck = "lake_recheck"
+	stepRewrite     = "rewrite"
+	stepPhysical    = "physical"
+	stepSave        = "save"
 )
 
 // The din_erase_* metrics are eraser-owned. NOT promauto: package erase is
@@ -30,7 +33,7 @@ var (
 	})
 	eraseStepErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "din_erase_step_errors_total",
-		Help: "Failed eraser steps (poll, pending, wal, lake_first, lake_settle, rewrite, physical, save); each is retried next tick.",
+		Help: "Failed eraser steps (poll, pending, wal, lake_first, lake_settle, lake_recheck, rewrite, physical, save); each is retried next tick. poll counts export-feed failures, which hold the cursor and so block every later hard delete.",
 	}, []string{"step"})
 	erasePendingGauge = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "din_erase_pending",
@@ -38,7 +41,15 @@ var (
 	})
 	eraseOldestPendingSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "din_erase_oldest_pending_seconds",
-		Help: "Age (since confirmed_at) of the oldest erasure without physical_done_at, as of the last tick; 0 when none.",
+		Help: "Age (since confirmed_at) of the oldest erasure without physical_done_at, as of the last tick; 0 when none. Physical done waits for LAKE_SNAPSHOT_RETENTION after the rewrite, so this is normally above it.",
+	})
+	eraseOldestUnsettledSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "din_erase_oldest_unsettled_seconds",
+		Help: "Age (since confirmed_at) of the oldest erasure whose raw rows may still be readable: no lake_done_at yet, or rows found after it that the last tick could not delete. 0 when none.",
+	})
+	eraseLateRowsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "din_erase_late_rows_total",
+		Help: "Raw rows of an erased era deleted after its settle pass: late sink commits, or events admitted after the WAL purge.",
 	})
 	eraseWALSkippedTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "din_erase_wal_skipped_total",
@@ -54,10 +65,10 @@ var registerMetricsOnce sync.Once
 // step label is initialised to 0 so increase() sees the first error.
 func registerMetrics() {
 	registerMetricsOnce.Do(func() {
-		for _, s := range []string{stepPoll, stepPending, stepWAL, stepLakeFirst, stepLakeSettle, stepRewrite, stepPhysical, stepSave} {
+		for _, s := range []string{stepPoll, stepPending, stepWAL, stepLakeFirst, stepLakeSettle, stepLakeRecheck, stepRewrite, stepPhysical, stepSave} {
 			eraseStepErrorsTotal.WithLabelValues(s)
 		}
 		prometheus.MustRegister(eraseConfirmedTotal, eraseStepErrorsTotal, erasePendingGauge,
-			eraseOldestPendingSeconds, eraseWALSkippedTotal)
+			eraseOldestPendingSeconds, eraseOldestUnsettledSeconds, eraseLateRowsTotal, eraseWALSkippedTotal)
 	})
 }

@@ -50,18 +50,30 @@ func (l *Lake) EraseBlobKeys(ctx context.Context, subject string, from *time.Tim
 }
 
 // DeleteSubjectRows deletes the subject's raw rows at or after from (nil: all)
-// and returns the total removed. It repeats until a round removes nothing (at
-// most maxDeleteRounds): a DELETE racing compaction can remove nothing while
-// rows remain, so the caller must still recount before declaring done.
-func (l *Lake) DeleteSubjectRows(ctx context.Context, subject string, from *time.Time) (int64, error) {
+// whose blob key is empty or among keys, and returns the total removed. keys
+// must be the blob keys the caller just read (EraseBlobKeys) and deleted: a row
+// that committed after that read carries a key nobody deleted, so it survives
+// for the next pass instead of orphaning its blob. The caller's recount then
+// fails until a later pass collects the key (late, never early).
+//
+// It repeats until a round removes nothing (at most maxDeleteRounds): a DELETE
+// racing compaction can remove nothing while rows remain, so the caller must
+// still recount before declaring done.
+func (l *Lake) DeleteSubjectRows(ctx context.Context, subject string, from *time.Time, keys []string) (int64, error) {
 	f := fromArg(from)
+	q := `DELETE FROM lake.raw_events WHERE subject = ? AND (? IS NULL OR "time" >= ?)
+		AND (data_index_key IS NULL OR data_index_key = '')`
+	args := []any{subject, f, f}
+	if len(keys) > 0 {
+		q = `DELETE FROM lake.raw_events WHERE subject = ? AND (? IS NULL OR "time" >= ?)
+		AND (data_index_key IS NULL OR data_index_key = '' OR list_contains(?::VARCHAR[], data_index_key))`
+		args = append(args, keys)
+	}
 	var total int64
 	for range maxDeleteRounds {
 		var n int64
 		err := retryCatalog(ctx, func() error {
-			res, err := l.db.ExecContext(ctx,
-				`DELETE FROM lake.raw_events WHERE subject = ? AND (? IS NULL OR "time" >= ?)`,
-				subject, f, f)
+			res, err := l.db.ExecContext(ctx, q, args...)
 			if err != nil {
 				return err
 			}

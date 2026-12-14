@@ -60,6 +60,11 @@ type fakeLake struct {
 	releasedCalls [][]string
 	released      bool
 	inlined       int64
+	countCalls    int
+	// onBlobKeys runs after EraseBlobKeys call n has read the keys, outside
+	// the lock: a row the sink commits between the key read and the DELETE.
+	onBlobKeys   func(call int)
+	blobKeyCalls int
 }
 
 func (f *fakeLake) DB() *sql.DB { return f.db }
@@ -70,7 +75,8 @@ func inEra(r fakeRow, subject string, from *time.Time) bool {
 
 func (f *fakeLake) EraseBlobKeys(_ context.Context, subject string, from *time.Time) ([]string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.blobKeyCalls++
+	call := f.blobKeyCalls
 	set := map[string]struct{}{}
 	for _, r := range f.rows {
 		if inEra(r, subject, from) && r.key != "" {
@@ -82,17 +88,24 @@ func (f *fakeLake) EraseBlobKeys(_ context.Context, subject string, from *time.T
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	hook := f.onBlobKeys
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
 	return keys, nil
 }
 
-func (f *fakeLake) DeleteSubjectRows(_ context.Context, subject string, from *time.Time) (int64, error) {
+// DeleteSubjectRows deletes era rows that have no key or one of keys, as the
+// lake does.
+func (f *fakeLake) DeleteSubjectRows(_ context.Context, subject string, from *time.Time, keys []string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCalls++
 	kept := f.rows[:0]
 	var n int64
 	for _, r := range f.rows {
-		if inEra(r, subject, from) {
+		if inEra(r, subject, from) && (r.key == "" || slices.Contains(keys, r.key)) {
 			n++
 			continue
 		}
@@ -105,6 +118,7 @@ func (f *fakeLake) DeleteSubjectRows(_ context.Context, subject string, from *ti
 func (f *fakeLake) CountSubjectRows(_ context.Context, subject string, from *time.Time) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.countCalls++
 	n := f.extraCount
 	for _, r := range f.rows {
 		if inEra(r, subject, from) {
@@ -160,7 +174,7 @@ func (f *fakeLake) snapshot() fakeLake {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return fakeLake{
-		rows: slices.Clone(f.rows), deleteCalls: f.deleteCalls,
+		rows: slices.Clone(f.rows), deleteCalls: f.deleteCalls, countCalls: f.countCalls,
 		rewriteTables: slices.Clone(f.rewriteTables), releasedCalls: slices.Clone(f.releasedCalls),
 	}
 }
@@ -449,6 +463,214 @@ func TestEraser_SettlePassCatchesLateRows(t *testing.T) {
 	})
 }
 
+// TestEraser_BlobRaceKeepsRowAndBlob: a keyed row committed between a pass's
+// key read and its DELETE keeps both its row and its blob; a later pass
+// collects the key and deletes the blob, then the row.
+func TestEraser_BlobRaceKeepsRowAndBlob(t *testing.T) {
+	for name, raceCall := range map[string]int{"first pass": 1, "settle pass": 2} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, 10*time.Minute)
+			r.lake.rows = []fakeRow{{subjS, eraseFrom.Add(time.Hour), "k1"}}
+			r.lake.onBlobKeys = func(call int) {
+				if call == raceCall {
+					r.lake.set(func(f *fakeLake) { f.rows = append(f.rows, fakeRow{subjS, eraseFrom.Add(2 * time.Hour), "k9"}) })
+				}
+			}
+			saveErasure(t, r.db, Erasure{Subject: subjS, From: timePtr(eraseFrom), ConfirmedAt: eraseT0})
+
+			_, err := r.step(t, subjS)
+			require.NoError(t, err)
+			if raceCall == 2 {
+				r.clock.advance(10 * time.Minute)
+				x, err := r.step(t, subjS)
+				require.Error(t, err, "the surviving row fails the settle recount")
+				assert.Nil(t, x.LakeDoneAt)
+			}
+			assert.Equal(t, []fakeRow{{subjS, eraseFrom.Add(2 * time.Hour), "k9"}}, r.lake.snapshot().rows,
+				"the row whose key was not collected survives")
+			assert.NotContains(t, r.blobs.deletedKeys(), "k9", "and so does its blob")
+
+			r.clock.advance(10 * time.Minute)
+			x, err := r.step(t, subjS)
+			require.NoError(t, err)
+			require.NotNil(t, x.LakeDoneAt)
+			assert.Equal(t, []string{"k1", "k9"}, r.blobs.deletedKeys(), "the next pass deletes its blob")
+			assert.Empty(t, r.lake.snapshot().rows)
+		})
+	}
+}
+
+// TestEraser_LateRowsAfterLakeDone: rows that land after lake_done_at are
+// deleted while waiting for dq, and rows that land after the rewrite make the
+// physical stage delete them and rewrite again before physical_done_at.
+func TestEraser_LateRowsAfterLakeDone(t *testing.T) {
+	r := newRig(t, 10*time.Minute)
+	saveErasure(t, r.db, lakeDone(subjS))
+	createDQTable(t, r.db)
+	markDQ(t, r.db, subjS, nil)
+	r.lake.set(func(f *fakeLake) {
+		f.rows = []fakeRow{{subjS, eraseFrom.Add(5 * time.Hour), "k5"}, {subjS, eraseFrom.Add(-time.Hour), "k0"}}
+		f.rewriteOut = []string{"/lake/a.parquet"}
+	})
+	lateBefore := counterValue(t, eraseLateRowsTotal)
+
+	x, err := r.step(t, subjS)
+	require.NoError(t, err)
+	assert.Equal(t, []fakeRow{{subjS, eraseFrom.Add(-time.Hour), "k0"}}, r.lake.snapshot().rows, "deleted while dq is not done")
+	assert.Equal(t, []string{"k5"}, r.blobs.deletedKeys())
+	assert.Nil(t, x.RewriteDoneAt)
+	assert.InDelta(t, 1, counterValue(t, eraseLateRowsTotal)-lateBefore, 0)
+
+	markDQ(t, r.db, subjS, timePtr(eraseT0))
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	require.NotNil(t, x.RewriteDoneAt)
+	assert.Nil(t, x.PhysicalDoneAt, "FilesReleased false")
+
+	// A row lands after the rewrite; the replaced files are released anyway.
+	r.clock.advance(time.Hour)
+	r.lake.set(func(f *fakeLake) {
+		f.rows = append(f.rows, fakeRow{subjS, eraseFrom.Add(6 * time.Hour), "k6"})
+		f.released = true
+		f.rewriteOut = []string{"/lake/b.parquet"}
+	})
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	assert.Nil(t, x.PhysicalDoneAt, "physical done waits for the late row's own rewrite")
+	assert.Nil(t, x.RewriteDoneAt, "the rewrite is run again")
+	assert.Nil(t, pendingFor(t, r.db, subjS).RewriteDoneAt, "and that is saved")
+	assert.Equal(t, []fakeRow{{subjS, eraseFrom.Add(-time.Hour), "k0"}}, r.lake.snapshot().rows)
+	assert.Equal(t, []string{"k5", "k6"}, r.blobs.deletedKeys())
+	assert.Len(t, r.lake.snapshot().rewriteTables, 1)
+
+	r.lake.set(func(f *fakeLake) { f.released = false })
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	assert.Len(t, r.lake.snapshot().rewriteTables, 2, "a fresh rewrite over the files the late row landed in")
+	require.NotNil(t, x.RewriteDoneAt)
+	assert.True(t, r.clock.now().Equal(*x.RewriteDoneAt))
+	assert.Equal(t, []string{"/lake/a.parquet", "/lake/b.parquet"}, storedPaths(t, r.db, subjS), "both rewrites' files are tracked")
+	assert.Nil(t, x.PhysicalDoneAt)
+
+	r.lake.set(func(f *fakeLake) { f.released = true })
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	require.NotNil(t, x.PhysicalDoneAt)
+	calls := r.lake.snapshot().releasedCalls
+	assert.Equal(t, []string{"/lake/a.parquet", "/lake/b.parquet"}, calls[len(calls)-1])
+	assert.InDelta(t, 2, counterValue(t, eraseLateRowsTotal)-lateBefore, 0)
+}
+
+// TestEraser_LateRowsThatStayAreUnsettled: rows found after lake_done_at that
+// a re-delete cannot clear fail the step, are counted under lake_recheck, and
+// keep the erasure in the unsettled gauge until they are gone.
+func TestEraser_LateRowsThatStayAreUnsettled(t *testing.T) {
+	r := newRig(t, 10*time.Minute)
+	saveErasure(t, r.db, lakeDone(subjS))
+	r.lake.set(func(f *fakeLake) { f.extraCount = 1 })
+
+	before := stepErrors(t, "lake_recheck")
+	x, err := r.step(t, subjS)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errLateRows)
+	assert.Nil(t, x.RewriteDoneAt)
+	assert.InDelta(t, 1, stepErrors(t, "lake_recheck")-before, 0)
+
+	r.e.tick(context.Background())
+	assert.InDelta(t, (2 * time.Hour).Seconds(), gaugeValue(t, eraseOldestUnsettledSeconds), 0,
+		"age since confirmed_at")
+	assert.InDelta(t, (2 * time.Hour).Seconds(), gaugeValue(t, eraseOldestPendingSeconds), 0)
+
+	r.lake.set(func(f *fakeLake) { f.extraCount = 0 })
+	r.e.tick(context.Background())
+	assert.Zero(t, gaugeValue(t, eraseOldestUnsettledSeconds), "settled again")
+	assert.InDelta(t, (2 * time.Hour).Seconds(), gaugeValue(t, eraseOldestPendingSeconds), 0, "still not physically done")
+}
+
+// TestEraser_UnsettledGauge: an erasure before lake_done_at is unsettled; one
+// past it waiting on dq or physical release is not.
+func TestEraser_UnsettledGauge(t *testing.T) {
+	r := newRig(t, 10*time.Minute)
+	saveErasure(t, r.db, lakeDone(subjR)) // confirmed 2h ago, settled
+	saveErasure(t, r.db, Erasure{Subject: subjS, From: timePtr(eraseFrom), ConfirmedAt: eraseT0.Add(-time.Hour)})
+
+	r.e.tick(context.Background())
+	assert.InDelta(t, time.Hour.Seconds(), gaugeValue(t, eraseOldestUnsettledSeconds), 0, "S has not passed its settle pass")
+	assert.InDelta(t, (2 * time.Hour).Seconds(), gaugeValue(t, eraseOldestPendingSeconds), 0)
+
+	r.clock.advance(10 * time.Minute)
+	r.e.tick(context.Background())
+	require.NotNil(t, pendingFor(t, r.db, subjS).LakeDoneAt)
+	assert.Zero(t, gaugeValue(t, eraseOldestUnsettledSeconds))
+}
+
+// TestEraser_PhysicalScansWaitForRetention: the catalog scans start only at
+// rewrite_done_at + SnapshotRetention, while the late-rows recount runs on
+// every tick.
+func TestEraser_PhysicalScansWaitForRetention(t *testing.T) {
+	r := newRig(t, 10*time.Minute)
+	r.e.cfg.SnapshotRetention = 72 * time.Hour
+	saveErasure(t, r.db, lakeDone(subjS))
+	createDQTable(t, r.db)
+	markDQ(t, r.db, subjS, timePtr(eraseT0))
+	r.lake.set(func(f *fakeLake) {
+		f.rewriteOut = []string{"/lake/a.parquet"}
+		f.released = true
+	})
+
+	x, err := r.step(t, subjS)
+	require.NoError(t, err)
+	require.NotNil(t, x.RewriteDoneAt)
+	assert.Nil(t, x.PhysicalDoneAt)
+	assert.Empty(t, r.lake.snapshot().releasedCalls, "nothing can be released before retention")
+
+	r.clock.advance(72*time.Hour - time.Second)
+	counts := r.lake.snapshot().countCalls
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	assert.Nil(t, x.PhysicalDoneAt)
+	assert.Empty(t, r.lake.snapshot().releasedCalls)
+	assert.Greater(t, r.lake.snapshot().countCalls, counts, "the late-rows recount still runs")
+
+	r.clock.advance(time.Second)
+	x, err = r.step(t, subjS)
+	require.NoError(t, err)
+	require.NotNil(t, x.PhysicalDoneAt)
+	assert.Equal(t, [][]string{{"/lake/a.parquet"}}, r.lake.snapshot().releasedCalls)
+
+	t.Run("a late row during the wait restarts the clock", func(t *testing.T) {
+		r := newRig(t, 10*time.Minute)
+		r.e.cfg.SnapshotRetention = 72 * time.Hour
+		saveErasure(t, r.db, lakeDone(subjS))
+		createDQTable(t, r.db)
+		markDQ(t, r.db, subjS, timePtr(eraseT0))
+		r.lake.set(func(f *fakeLake) { f.released = true })
+		x, err := r.step(t, subjS)
+		require.NoError(t, err)
+		require.NotNil(t, x.RewriteDoneAt)
+
+		r.clock.advance(time.Hour)
+		r.lake.set(func(f *fakeLake) { f.rows = []fakeRow{{subjS, eraseFrom.Add(time.Hour), ""}} })
+		x, err = r.step(t, subjS)
+		require.NoError(t, err)
+		assert.Nil(t, x.RewriteDoneAt)
+		assert.Empty(t, r.lake.snapshot().rows)
+
+		x, err = r.step(t, subjS)
+		require.NoError(t, err)
+		require.NotNil(t, x.RewriteDoneAt)
+		assert.True(t, eraseT0.Add(time.Hour).Equal(*x.RewriteDoneAt))
+		r.clock.advance(72*time.Hour - time.Second)
+		x, err = r.step(t, subjS)
+		require.NoError(t, err)
+		assert.Nil(t, x.PhysicalDoneAt, "72h from the second rewrite, not the first")
+		r.clock.advance(time.Second)
+		x, err = r.step(t, subjS)
+		require.NoError(t, err)
+		assert.NotNil(t, x.PhysicalDoneAt)
+	})
+}
+
 func TestEraser_RewriteWaitsForDQ(t *testing.T) {
 	r := newRig(t, 10*time.Minute)
 	r.lake.rewriteOut = []string{"/lake/main/raw_events/ducklake-a.parquet", "/lake/main/raw_events/ducklake-b-delete.parquet"}
@@ -718,7 +940,8 @@ func TestEraser_NewRegistersMetrics(t *testing.T) {
 		names[f.GetName()] = true
 	}
 	for _, n := range []string{"din_erase_confirmed_total", "din_erase_step_errors_total", "din_erase_pending",
-		"din_erase_oldest_pending_seconds", "din_erase_wal_skipped_total"} {
+		"din_erase_oldest_pending_seconds", "din_erase_oldest_unsettled_seconds", "din_erase_late_rows_total",
+		"din_erase_wal_skipped_total"} {
 		assert.True(t, names[n], "%s not registered", n)
 	}
 }
@@ -935,4 +1158,100 @@ func TestEraser_DQLagPastSnapshotKeep(t *testing.T) {
 	x = step()
 	require.NotNil(t, x.PhysicalDoneAt)
 	assert.Zero(t, onDisk())
+}
+
+// TestEraser_RealLakeLateRowsAfterRewrite: rows that commit after the rewrite
+// are found by the physical stage's recount once the first rewrite's files are
+// released; they are deleted, a second rewrite tracks the files they landed in,
+// and physical done waits until no parquet file on disk holds an erased row.
+func TestEraser_RealLakeLateRowsAfterRewrite(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dataPath := filepath.Join(dir, "data")
+	l, err := lake.Open(ctx, lake.Config{CatalogDSN: filepath.Join(dir, "meta.ducklake"), DataPath: dataPath})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	db := l.DB()
+	require.NoError(t, EnsureTables(ctx, db))
+	blobs, err := fsstore.New(filepath.Join(dir, "blobs"))
+	require.NoError(t, err)
+	require.NoError(t, blobs.PutObject(ctx, "k-late", []byte("late")))
+	ev := func(id, subject string, ts time.Time, key string) cloudevent.StoredEvent {
+		return cloudevent.StoredEvent{RawEvent: cloudevent.RawEvent{
+			CloudEventHeader: cloudevent.CloudEventHeader{SpecVersion: cloudevent.SpecVersion, Type: "dimo.status",
+				Subject: subject, Source: "0xConn", Producer: "0xDev", ID: id, Time: ts},
+			Data: []byte(`{"v":1}`)}, DataIndexKey: key}
+	}
+	// Each bundle mixes S's era rows with padding, so the DELETE leaves a
+	// merge-on-read delete file over a data file that still holds S's bytes.
+	write := func(prefix string, key string) {
+		var evs []cloudevent.StoredEvent
+		for i := range 60 {
+			evs = append(evs, ev(fmt.Sprintf("%s-s%d", prefix, i), subjS, eraseFrom.Add(time.Hour), key))
+		}
+		for i := range 300 {
+			evs = append(evs, ev(fmt.Sprintf("%s-p%d", prefix, i), "did:dimo:eraser:pad", eraseFrom, ""))
+		}
+		w, err := l.NewWriter(ctx, lake.RawTable)
+		require.NoError(t, err)
+		require.NoError(t, w.WriteBundle(ctx, evs))
+		require.NoError(t, w.Close())
+	}
+	onDisk := func() int {
+		var parquet []string
+		require.NoError(t, filepath.WalkDir(dataPath, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(p, ".parquet") {
+				parquet = append(parquet, p)
+			}
+			return nil
+		}))
+		return subjectRowsIn(t, db, subjS, parquet, eraseFrom)
+	}
+	release := func() {
+		m := lake.NewMaintainer(l, lake.MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+		require.NoError(t, m.Cycle(ctx))
+	}
+	write("a", "")
+
+	saveErasure(t, db, Erasure{Subject: subjS, From: timePtr(eraseFrom), ConfirmedAt: eraseT0})
+	clock := &testClock{t: eraseT0}
+	e := New(Config{Settle: time.Minute}, nil, l, blobs, (&fakeWAL{purged: true}).purge, zerolog.Nop())
+	e.now = clock.now
+	step := func() Erasure {
+		t.Helper()
+		x := pendingFor(t, db, subjS)
+		require.NotNil(t, x)
+		got, err := e.Step(ctx, *x)
+		require.NoError(t, err)
+		return got
+	}
+	step()
+	clock.advance(time.Minute)
+	require.NotNil(t, step().LakeDoneAt)
+	createDQTable(t, db)
+	markDQ(t, db, subjS, timePtr(eraseT0))
+	require.NotNil(t, step().RewriteDoneAt)
+
+	// A slow sink commit lands S's era rows (with a blob) after the rewrite.
+	write("late", "k-late")
+	release() // the first rewrite's files are gone
+	x := step()
+	assert.Nil(t, x.PhysicalDoneAt, "the late rows were found")
+	assert.Nil(t, x.RewriteDoneAt, "so the rewrite runs again")
+	n, err := l.CountSubjectRows(ctx, subjS, timePtr(eraseFrom))
+	require.NoError(t, err)
+	assert.Zero(t, n, "and they are deleted")
+	_, err = os.Stat(filepath.Join(dir, "blobs", "k-late"))
+	assert.True(t, os.IsNotExist(err), "with their blob")
+	require.Equal(t, 60, onDisk(), "their bytes are still in a data file, masked by a delete file")
+
+	x = step()
+	require.NotNil(t, x.RewriteDoneAt)
+	assert.Nil(t, x.PhysicalDoneAt, "the second rewrite's files are not released yet")
+	assert.Equal(t, 60, subjectRowsIn(t, db, subjS, storedPaths(t, db, subjS), eraseFrom), "the stored paths cover the late rows' file")
+
+	release()
+	x = step()
+	require.NotNil(t, x.PhysicalDoneAt)
+	assert.Zero(t, onDisk(), "no data file holds an erased row")
 }

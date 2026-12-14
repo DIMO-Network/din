@@ -30,8 +30,10 @@ const (
 	updated_at TIMESTAMP WITH TIME ZONE)`
 
 	// filesDDL holds the data/delete file paths a subject's rewrite replaced:
-	// physical deletion is done once none is left in the catalog. One path may
-	// be stored for several subjects (a shared rewrite).
+	// physical deletion is done once none is left in the catalog. Each car
+	// runs its own rewrite, but one path may still be stored for several
+	// subjects: every rewrite also records all files already ended or
+	// scheduled for deletion lake-wide.
 	filesDDL = `CREATE TABLE IF NOT EXISTS meta.din_erasure_files (
 	subject VARCHAR,
 	path VARCHAR)`

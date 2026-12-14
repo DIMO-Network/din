@@ -21,6 +21,11 @@ type Config struct {
 	// Settle is how long after the first lake pass the second runs, so rows
 	// the sink still held in memory (and redeliveries) are caught.
 	Settle time.Duration
+	// SnapshotRetention is the lake's LAKE_SNAPSHOT_RETENTION. The files a
+	// rewrite replaced stay referenced until snapshots older than the rewrite
+	// expire, so the physical-done catalog scans are skipped until
+	// rewrite_done_at + SnapshotRetention. Zero checks every tick.
+	SnapshotRetention time.Duration
 }
 
 const (
@@ -31,7 +36,7 @@ const (
 // Lake is the lake surface the eraser drives; *lake.Lake implements it.
 type Lake interface {
 	EraseBlobKeys(ctx context.Context, subject string, from *time.Time) ([]string, error)
-	DeleteSubjectRows(ctx context.Context, subject string, from *time.Time) (int64, error)
+	DeleteSubjectRows(ctx context.Context, subject string, from *time.Time, keys []string) (int64, error)
 	CountSubjectRows(ctx context.Context, subject string, from *time.Time) (int64, error)
 	RewriteTables(ctx context.Context, tables []string) (replaced []string, err error)
 	FilesReleased(ctx context.Context, paths []string) (bool, error)
@@ -50,6 +55,9 @@ type WAL func(ctx context.Context, subject string) (purged bool, err error)
 // first lake pass (blobs, then rows), a settle pass that must recount zero,
 // the rewrite once dq has finished too, and physical release of the replaced
 // files. Each stage is recorded in meta.din_erasures, so a restart resumes.
+// After the settle pass every tick recounts the raw rows: rows that land late
+// (a slow sink commit, events admitted after the WAL purge) are deleted again,
+// and a recount at the physical stage re-runs the rewrite.
 type Eraser struct {
 	cfg   Config
 	feed  *Feed
@@ -109,7 +117,7 @@ func (e *Eraser) tick(ctx context.Context) {
 		return
 	}
 	open := 0
-	var oldest time.Time
+	var oldest, oldestUnsettled time.Time
 	for _, x := range pending {
 		if ctx.Err() != nil {
 			return
@@ -120,17 +128,31 @@ func (e *Eraser) tick(ctx context.Context) {
 		}
 		if x.PhysicalDoneAt == nil {
 			open++
-			if oldest.IsZero() || x.ConfirmedAt.Before(oldest) {
-				oldest = x.ConfirmedAt
-			}
+			oldest = earliest(oldest, x.ConfirmedAt)
+		}
+		// Unsettled: raw rows of the era may still be readable in the lake.
+		if x.LakeDoneAt == nil || errors.Is(err, errLateRows) {
+			oldestUnsettled = earliest(oldestUnsettled, x.ConfirmedAt)
 		}
 	}
 	erasePendingGauge.Set(float64(open))
-	if open == 0 {
-		eraseOldestPendingSeconds.Set(0)
-	} else {
-		eraseOldestPendingSeconds.Set(e.now().Sub(oldest).Seconds())
+	eraseOldestPendingSeconds.Set(e.ageSeconds(oldest))
+	eraseOldestUnsettledSeconds.Set(e.ageSeconds(oldestUnsettled))
+}
+
+func earliest(cur, t time.Time) time.Time {
+	if cur.IsZero() || t.Before(cur) {
+		return t
 	}
+	return cur
+}
+
+// ageSeconds is the age of t; 0 when t is zero (nothing to report).
+func (e *Eraser) ageSeconds(t time.Time) float64 {
+	if t.IsZero() {
+		return 0
+	}
+	return e.now().Sub(t).Seconds()
 }
 
 // Step advances one erasure as far as it can, then saves it. On a failed
@@ -192,13 +214,19 @@ func (e *Eraser) advance(ctx context.Context, x *Erasure) (string, error) {
 			return stepLakeSettle, fmt.Errorf("recount: %w", err)
 		}
 		if left > 0 {
-			return stepLakeSettle, fmt.Errorf("%d rows remain after the settle pass (a DELETE raced compaction?)", left)
+			return stepLakeSettle, fmt.Errorf("%d rows remain after the settle pass (a DELETE raced compaction, or a row committed after the blob keys were read)", left)
 		}
 		x.LakeDoneAt = timePtr(e.now())
 		log.Info().Int("blobs", keys).Int64("rows", rows).Msg("erase: settle pass done, recount 0")
 	}
 
 	if x.RewriteDoneAt == nil {
+		// Rows that landed after the settle pass are deleted before the
+		// rewrite, and on every tick while waiting for dq (dq's raw-types check
+		// fails while they exist).
+		if _, err := e.recheckLate(ctx, *x); err != nil {
+			return stepLakeRecheck, err
+		}
 		done, err := dqDone(ctx, e.lake.DB(), x.Subject)
 		if err != nil {
 			return stepRewrite, err
@@ -227,28 +255,83 @@ func (e *Eraser) advance(ctx context.Context, x *Erasure) (string, error) {
 	}
 
 	if x.PhysicalDoneAt == nil {
-		paths, err := erasureFiles(ctx, e.lake.DB(), x.Subject)
-		if err != nil {
-			return stepPhysical, err
+		ready, files, perr := e.physicalReady(ctx, *x)
+		// Every tick, whether or not the catalog was scanned, and last before
+		// the stamp: rows that landed after the rewrite sit in files it never
+		// saw. Delete them and run the rewrite (and so the release) again.
+		late, lerr := e.recheckLate(ctx, *x)
+		if late > 0 {
+			x.RewriteDoneAt = nil
+			log.Warn().Int64("rows", late).Msg("erase: raw rows landed after the rewrite; rewriting again")
 		}
-		released, err := e.lake.FilesReleased(ctx, paths)
-		if err != nil {
-			return stepPhysical, err
+		if lerr != nil {
+			return stepLakeRecheck, errors.Join(lerr, perr)
 		}
-		if !released {
-			return "", nil
+		if perr != nil {
+			return stepPhysical, perr
 		}
-		inlined, err := e.lake.DeletedInlinedRows(ctx, x.Subject)
-		if err != nil {
-			return stepPhysical, err
-		}
-		if inlined > 0 {
+		if late > 0 || !ready {
 			return "", nil
 		}
 		x.PhysicalDoneAt = timePtr(e.now())
-		log.Info().Int("files", len(paths)).Msg("erase: physically erased")
+		log.Info().Int("files", files).Msg("erase: physically erased")
 	}
 	return "", nil
+}
+
+// physicalReady reports whether none of the subject's stored files is left in
+// the catalog and no deleted inlined row of the subject remains. Before
+// rewrite_done_at + SnapshotRetention the replaced files are still referenced
+// by unexpired snapshots, so the catalog scans are skipped.
+func (e *Eraser) physicalReady(ctx context.Context, x Erasure) (ready bool, files int, err error) {
+	if e.now().Before(x.RewriteDoneAt.Add(e.cfg.SnapshotRetention)) {
+		return false, 0, nil
+	}
+	paths, err := erasureFiles(ctx, e.lake.DB(), x.Subject)
+	if err != nil {
+		return false, 0, err
+	}
+	released, err := e.lake.FilesReleased(ctx, paths)
+	if err != nil || !released {
+		return false, len(paths), err
+	}
+	inlined, err := e.lake.DeletedInlinedRows(ctx, x.Subject)
+	if err != nil || inlined > 0 {
+		return false, len(paths), err
+	}
+	return true, len(paths), nil
+}
+
+// errLateRows marks a recheck that found era rows after lake_done_at and could
+// not clear them yet: they are still readable in the lake.
+var errLateRows = errors.New("raw rows of the erased era remain after lake_done_at")
+
+// recheckLate recounts the subject's era rows once the settle pass is done.
+// Found rows (late commits) get a full lake pass, blobs then rows, and a
+// recount that must be zero. It returns how many rows the first count found.
+func (e *Eraser) recheckLate(ctx context.Context, x Erasure) (int64, error) {
+	found, err := e.lake.CountSubjectRows(ctx, x.Subject, x.From)
+	if err != nil {
+		return 0, fmt.Errorf("recount: %w", err)
+	}
+	if found == 0 {
+		return 0, nil
+	}
+	keys, rows, err := e.lakePass(ctx, x)
+	eraseLateRowsTotal.Add(float64(rows))
+	if err != nil {
+		return found, fmt.Errorf("%w: %d found: %w", errLateRows, found, err)
+	}
+	left, err := e.lake.CountSubjectRows(ctx, x.Subject, x.From)
+	if err != nil {
+		return found, fmt.Errorf("%w: %d found, recount: %w", errLateRows, found, err)
+	}
+	if left > 0 {
+		return found, fmt.Errorf("%w: %d found, %d left after deleting them", errLateRows, found, left)
+	}
+	e.log.Warn().Str("subject", x.Subject).Int64("found", found).Int("blobs", keys).Int64("rows", rows).
+		Msg("erase: deleted raw rows that landed after the settle pass")
+	return found, nil
 }
 
 func (e *Eraser) purgeWAL(ctx context.Context, subject string) (bool, error) {
@@ -259,7 +342,9 @@ func (e *Eraser) purgeWAL(ctx context.Context, subject string) (bool, error) {
 }
 
 // lakePass deletes the era's blobs by exact key, then its raw rows: blobs
-// first, because the keys are read from the rows.
+// first, because the keys are read from the rows. Only rows whose key was just
+// deleted (or that have none) go: a row committed after the key read keeps its
+// row, so its blob is found by the next pass instead of orphaned.
 func (e *Eraser) lakePass(ctx context.Context, x Erasure) (int, int64, error) {
 	keys, err := e.lake.EraseBlobKeys(ctx, x.Subject, x.From)
 	if err != nil {
@@ -273,7 +358,7 @@ func (e *Eraser) lakePass(ctx context.Context, x Erasure) (int, int64, error) {
 			return 0, 0, fmt.Errorf("delete %d blobs: %w", len(keys), err)
 		}
 	}
-	n, err := e.lake.DeleteSubjectRows(ctx, x.Subject, x.From)
+	n, err := e.lake.DeleteSubjectRows(ctx, x.Subject, x.From, keys)
 	if err != nil {
 		return len(keys), n, fmt.Errorf("delete rows: %w", err)
 	}

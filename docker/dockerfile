@@ -2,7 +2,6 @@
 # no sibling checkout, no replace). Build from the repo root:
 #   docker build -f docker/dockerfile .
 FROM golang:1.27-bookworm AS build
-RUN useradd -u 10001 dimo
 WORKDIR /src
 # Resolve modules first so the dep layer caches across source changes (cloudevent is
 # public — no auth needed to fetch it).
@@ -15,7 +14,7 @@ RUN CGO_ENABLED=1 go build -o /din ./cmd/din
 RUN /din install-duckdb-extensions /duckdb-extensions
 
 # distroless/cc (not static): the DuckDB bindings link libstdc++.
-FROM gcr.io/distroless/cc-debian12 AS final
+FROM gcr.io/distroless/cc-debian13:nonroot AS final
 LABEL maintainer="DIMO <hello@dimo.zone>"
 USER nonroot:nonroot
 COPY --from=build --chown=nonroot:nonroot /din /

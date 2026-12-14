@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -153,7 +152,7 @@ func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, er
 	// Flushed here, that file lands in the before/after diff below.
 	for _, t := range existing {
 		q := fmt.Sprintf("CALL ducklake_flush_inlined_data('lake', table_name => %s)", sqlString(t))
-		if _, err := l.execCountTxn(ctx, q); err != nil {
+		if err := retryCatalog(ctx, func() error { _, err := l.execCountTxn(ctx, q); return err }); err != nil {
 			return nil, fmt.Errorf("erase flush %s: %w", t, err)
 		}
 	}
@@ -164,7 +163,7 @@ func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, er
 	var rewriteErr error
 	for _, t := range existing {
 		q := fmt.Sprintf("CALL ducklake_rewrite_data_files('lake', %s, delete_threshold => 0)", sqlString(t))
-		if _, err := l.execCountTxn(ctx, q); err != nil {
+		if err := retryCatalog(ctx, func() error { _, err := l.execCountTxn(ctx, q); return err }); err != nil {
 			rewriteErr = fmt.Errorf("erase rewrite %s: %w", t, err)
 			if isMixedPartitionPaths(err) {
 				rewriteErr = ErrMixedPartitionPaths
@@ -247,16 +246,7 @@ func scanEndedPaths(rows *sql.Rows, dataPath string) ([]string, error) {
 		if err := rows.Scan(&sp, &sr, &tp, &tr, &fp, &fr); err != nil {
 			return nil, err
 		}
-		p := fp
-		if fr {
-			p = filepath.Join(tp, p)
-			if tr {
-				p = filepath.Join(sp, p)
-				if sr {
-					p = filepath.Join(dataPath, p)
-				}
-			}
-		}
+		p := catalogFilePath(dataPath, sp, sr, tp, tr, fp, fr)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -269,22 +259,73 @@ func scanEndedPaths(rows *sql.Rows, dataPath string) ([]string, error) {
 // only after both. Catalog paths are relative, so files match on their unique
 // ducklake-<uuid> base name.
 func (l *Lake) FilesReleased(ctx context.Context, paths []string) (bool, error) {
+	if len(paths) == 0 {
+		return true, nil
+	}
+	want := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
-		base := filepath.Base(p)
-		var n int
-		err := l.db.QueryRowContext(ctx, `SELECT
-			(SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE path = ? OR path LIKE ?) +
-			(SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE path = ? OR path LIKE ?) +
-			(SELECT count(*) FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion WHERE path = ? OR path LIKE ?)`,
-			base, "%/"+base, base, "%/"+base, base, "%/"+base).Scan(&n)
+		want[pathBase(p)] = struct{}{}
+	}
+	// One pass per catalog table, compared in Go: three transfers per call
+	// regardless of len(paths).
+	for _, tbl := range []string{"ducklake_data_file", "ducklake_delete_file", "ducklake_files_scheduled_for_deletion"} {
+		found, err := l.anyCatalogPath(ctx, tbl, want)
 		if err != nil {
 			return false, fmt.Errorf("erase files released: %w", err)
 		}
-		if n > 0 {
+		if found {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func (l *Lake) anyCatalogPath(ctx context.Context, table string, want map[string]struct{}) (bool, error) {
+	rows, err := l.db.QueryContext(ctx, "SELECT path FROM __ducklake_metadata_lake."+table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close() //nolint:errcheck
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return false, err
+		}
+		if _, ok := want[pathBase(p)]; ok {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// pathBase is the last path element; plain string work so s3:// and gs:// paths
+// are never normalised.
+func pathBase(p string) string {
+	return p[strings.LastIndexByte(p, '/')+1:]
+}
+
+// catalogFilePath builds a file's absolute path from DuckLake's stored parts by
+// concatenation (stored directory paths end in '/'); filepath.Join would turn
+// s3://bucket into s3:/bucket.
+func catalogFilePath(dataPath, sp string, sr bool, tp string, tr bool, fp string, fr bool) string {
+	if !fr {
+		return fp
+	}
+	dir := withSlash(tp)
+	if tr {
+		dir = withSlash(sp) + dir
+		if sr {
+			dir = withSlash(dataPath) + dir
+		}
+	}
+	return dir + fp
+}
+
+func withSlash(s string) string {
+	if s == "" || strings.HasSuffix(s, "/") {
+		return s
+	}
+	return s + "/"
 }
 
 // DeletedInlinedRows counts the subject's rows that are deleted but still

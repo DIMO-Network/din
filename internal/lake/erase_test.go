@@ -350,3 +350,49 @@ func TestDeletedInlinedRows(t *testing.T) {
 	assert.True(t, released)
 	assert.Zero(t, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)), "no parquet file holds the erased row")
 }
+
+func TestCatalogFilePath_NoMangling(t *testing.T) {
+	t.Parallel()
+	got := catalogFilePath("s3://bucket/lake/", "main/", true, "raw_events/", true, "type=x/f.parquet", true)
+	assert.Equal(t, "s3://bucket/lake/main/raw_events/type=x/f.parquet", got)
+	got = catalogFilePath("/data/", "main/", true, "raw_events/", true, "f-delete.parquet", true)
+	assert.Equal(t, "/data/main/raw_events/f-delete.parquet", got)
+	assert.Equal(t, "s3://other/abs.parquet", catalogFilePath("s3://b/", "main/", true, "t/", true, "s3://other/abs.parquet", false))
+	assert.Equal(t, "f.parquet", pathBase("s3://bucket/a/b/f.parquet"))
+}
+
+func TestFilesReleased_LargePathList(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+	seedErase(t, l)
+	seedMoreSubjectRows(t, l)
+	from := eraseT
+	_, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
+	require.NoError(t, err)
+	require.NotEmpty(t, replaced)
+	seen := map[string]bool{}
+	for _, p := range replaced {
+		assert.False(t, seen[p], "duplicate path %s", p)
+		seen[p] = true
+	}
+
+	synthetic := make([]string, 0, 2000)
+	for i := range 2000 {
+		synthetic = append(synthetic, fmt.Sprintf("s3://b/main/raw_events/ducklake-fake-%d.parquet", i))
+	}
+	released, err := l.FilesReleased(ctx, synthetic)
+	require.NoError(t, err)
+	assert.True(t, released, "unknown paths are released")
+	released, err = l.FilesReleased(ctx, append(synthetic, replaced...))
+	require.NoError(t, err)
+	assert.False(t, released, "a real, still-referenced path among thousands is found")
+
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, append(synthetic, replaced...))
+	require.NoError(t, err)
+	assert.True(t, released)
+}

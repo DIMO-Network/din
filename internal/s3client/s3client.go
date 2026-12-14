@@ -24,7 +24,7 @@ import (
 const (
 	putObjectTimeout = 30 * time.Second
 	// deleteBatchSize is the S3 DeleteObjects per-request key limit.
-	deleteBatchSize = 1000
+	deleteBatchSize  = 1000
 	maxRetryAttempts = 3
 )
 

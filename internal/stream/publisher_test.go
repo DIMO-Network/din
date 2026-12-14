@@ -203,7 +203,7 @@ func TestPublishBatch_PreservesErrorSemantics(t *testing.T) {
 	// treating 413 as permanent drops the retryable sibling.
 	t.Run("mixed batch transient-first returns 503 not 413", func(t *testing.T) {
 		js := &seqJS{futures: []jetstream.PubAckFuture{
-			errFut(errors.New("no responders")),                  // event 0: transient
+			errFut(errors.New("no responders")),                   // event 0: transient
 			errFut(fmt.Errorf("publish: %w", nats.ErrMaxPayload)), // event 1: oversized
 		}}
 		err := stream.NewPublisher(js, 1).PublishBatch(context.Background(), batchEvents(2))

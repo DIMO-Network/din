@@ -162,6 +162,11 @@ func Open(ctx context.Context, cfg Config) (*Lake, error) {
 		maxConns = 8
 	}
 	db.SetMaxOpenConns(maxConns)
+	// Keep every released conn idle. The database/sql default of 2 closes the
+	// rest after each burst, and each pooled conn attaches the catalog: with a
+	// Postgres catalog that is new libpq connections and TLS handshakes for
+	// every conn redialed on the next burst. Mirrors dq (duck.go).
+	db.SetMaxIdleConns(maxConns)
 	db.SetConnMaxIdleTime(0) // pinned writer conns must not be reaped
 	// Recycle pooled connections by age so a maintainer connection whose
 	// DuckLake→Postgres catalog attach is poisoned by a PG blip is dropped and

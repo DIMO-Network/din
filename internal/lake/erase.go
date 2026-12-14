@@ -148,31 +148,118 @@ func (l *Lake) RewriteTables(ctx context.Context, tables []string) ([]string, er
 			existing = append(existing, t)
 		}
 	}
+	// Flush inlined rows first: otherwise the Maintainer's flush can later write
+	// a deleted inlined row into a new parquet file, masked by a delete file.
+	// Flushed here, that file lands in the before/after diff below.
+	for _, t := range existing {
+		q := fmt.Sprintf("CALL ducklake_flush_inlined_data('lake', table_name => %s)", sqlString(t))
+		if _, err := l.execCountTxn(ctx, q); err != nil {
+			return nil, fmt.Errorf("erase flush %s: %w", t, err)
+		}
+	}
 	before, err := l.activeFilePaths(ctx, existing)
 	if err != nil {
 		return nil, fmt.Errorf("erase list files: %w", err)
 	}
+	var rewriteErr error
 	for _, t := range existing {
 		q := fmt.Sprintf("CALL ducklake_rewrite_data_files('lake', %s, delete_threshold => 0)", sqlString(t))
 		if _, err := l.execCountTxn(ctx, q); err != nil {
+			rewriteErr = fmt.Errorf("erase rewrite %s: %w", t, err)
 			if isMixedPartitionPaths(err) {
-				return nil, ErrMixedPartitionPaths
+				rewriteErr = ErrMixedPartitionPaths
 			}
-			return nil, fmt.Errorf("erase rewrite %s: %w", t, err)
+			break
 		}
 	}
+	// Collected even after a partial failure, so a caller keeps the files of the
+	// tables that did commit.
 	after, err := l.activeFilePaths(ctx, existing)
 	if err != nil {
+		if rewriteErr != nil {
+			return nil, rewriteErr
+		}
 		return nil, fmt.Errorf("erase list files: %w", err)
 	}
-	var replaced []string
+	set := map[string]struct{}{}
 	for p := range before {
 		if _, ok := after[p]; !ok {
-			replaced = append(replaced, p)
+			set[p] = struct{}{}
 		}
 	}
+	// Files already ended (a DELETE that dropped every row of a file, or another
+	// rewrite/merge since) are inactive yet still hold the bytes until cleanup.
+	// Including them errs toward late, never early.
+	ended, err := l.endedFilePaths(ctx, existing)
+	if err != nil {
+		if rewriteErr != nil {
+			return nil, rewriteErr
+		}
+		return nil, fmt.Errorf("erase list ended files: %w", err)
+	}
+	for _, p := range ended {
+		set[p] = struct{}{}
+	}
+	replaced := make([]string, 0, len(set))
+	for p := range set {
+		replaced = append(replaced, p)
+	}
 	sort.Strings(replaced)
-	return replaced, nil
+	return replaced, rewriteErr
+}
+
+// endedFilePaths returns the absolute paths of the tables' data and delete
+// files whose end_snapshot is set (superseded but not yet cleaned up).
+func (l *Lake) endedFilePaths(ctx context.Context, tables []string) ([]string, error) {
+	var dataPath string
+	if err := l.db.QueryRowContext(ctx,
+		`SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'data_path'`).Scan(&dataPath); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, f := range []struct{ tbl, col string }{{"ducklake_data_file", "data_file_id"}, {"ducklake_delete_file", "delete_file_id"}} {
+		for _, t := range tables {
+			rows, err := l.db.QueryContext(ctx, fmt.Sprintf(
+				`SELECT s.path, s.path_is_relative, t.path, t.path_is_relative, f.path, f.path_is_relative
+				 FROM __ducklake_metadata_lake.%s f
+				 JOIN __ducklake_metadata_lake.ducklake_table t ON t.table_id = f.table_id
+				 JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id
+				 WHERE t.table_name = ? AND t.end_snapshot IS NULL AND f.end_snapshot IS NOT NULL`, f.tbl), t)
+			if err != nil {
+				return nil, err
+			}
+			paths, err := scanEndedPaths(rows, dataPath)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, paths...)
+		}
+	}
+	return out, nil
+}
+
+func scanEndedPaths(rows *sql.Rows, dataPath string) ([]string, error) {
+	defer rows.Close() //nolint:errcheck
+	var out []string
+	for rows.Next() {
+		var sp, tp, fp string
+		var sr, tr, fr bool
+		if err := rows.Scan(&sp, &sr, &tp, &tr, &fp, &fr); err != nil {
+			return nil, err
+		}
+		p := fp
+		if fr {
+			p = filepath.Join(tp, p)
+			if tr {
+				p = filepath.Join(sp, p)
+				if sr {
+					p = filepath.Join(dataPath, p)
+				}
+			}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // FilesReleased reports whether none of paths (as RewriteTables returned them)
@@ -218,7 +305,7 @@ func (l *Lake) DeletedInlinedRows(ctx context.Context, subject string) (int64, e
 				return 0, fmt.Errorf("erase inlined describe: %w", err)
 			}
 			if hasSubject == 0 {
-				continue
+				return 0, fmt.Errorf("erase inlined: %s has no subject column", n)
 			}
 			var c int64
 			if err := l.db.QueryRowContext(ctx, fmt.Sprintf(

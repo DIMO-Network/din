@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,6 +211,7 @@ func TestFilesReleased(t *testing.T) {
 		require.NoError(t, err, "pre-rewrite file still on disk right after the rewrite")
 	}
 
+	assert.Positive(t, subjectRowsInParquet(t, l, eraseS, replaced), "replaced holds the erased rows")
 	released, err = l.FilesReleased(ctx, replaced)
 	require.NoError(t, err)
 	assert.False(t, released, "rewrite alone releases nothing")
@@ -231,6 +234,82 @@ func TestFilesReleased(t *testing.T) {
 	}
 }
 
+// subjectRowsInParquet counts the subject's rows across the given parquet
+// files, skipping delete files (a different schema).
+func subjectRowsInParquet(t *testing.T, l *Lake, subject string, files []string) int {
+	t.Helper()
+	total := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "-delete.parquet") {
+			continue
+		}
+		if _, err := os.Stat(f); err != nil {
+			continue
+		}
+		var n int
+		require.NoError(t, l.DB().QueryRowContext(context.Background(), fmt.Sprintf(
+			`SELECT count(*) FROM read_parquet(%s) WHERE subject = ?`, sqlString(f)), subject).Scan(&n))
+		total += n
+	}
+	return total
+}
+
+func allParquet(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	require.NoError(t, filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".parquet") {
+			out = append(out, p)
+		}
+		return nil
+	}))
+	return out
+}
+
+func TestFilesReleased_WholeFileDrop(t *testing.T) {
+	t.Parallel()
+	l, dataPath := openTestLake(t)
+	ctx := context.Background()
+	// The subject's rows live in a file of their own: the DELETE drops the whole
+	// file (ends it) and writes no delete file, so before/after never sees it.
+	var own []cloudevent.StoredEvent
+	for i := range 300 {
+		own = append(own, testEvent(fmt.Sprintf("own%d", i), "dimo.status", eraseS, eraseT.Add(time.Hour)))
+	}
+	writeErase(t, l, own...)
+	var other []cloudevent.StoredEvent
+	for i := range 300 {
+		other = append(other, testEvent(fmt.Sprintf("oth%d", i), "dimo.status", eraseR, eraseT))
+	}
+	writeErase(t, l, other...)
+	require.Equal(t, 300, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)))
+
+	from := eraseT
+	n, err := l.DeleteSubjectRows(ctx, eraseS, &from)
+	require.NoError(t, err)
+	require.EqualValues(t, 300, n)
+	replaced, err := l.RewriteTables(ctx, []string{"raw_events"})
+	require.NoError(t, err)
+	require.NotEmpty(t, replaced)
+	assert.Equal(t, 300, subjectRowsInParquet(t, l, eraseS, replaced), "replaced holds the erased rows")
+
+	released, err := l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.False(t, released)
+	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: time.Hour}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.False(t, released, "expired, not cleaned up")
+
+	m = NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
+	require.NoError(t, m.Cycle(ctx))
+	released, err = l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.True(t, released)
+	assert.Zero(t, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)))
+}
+
 func TestDeletedInlinedRows(t *testing.T) {
 	t.Parallel()
 	l, dataPath := openTestLake(t)
@@ -238,6 +317,7 @@ func TestDeletedInlinedRows(t *testing.T) {
 	writeErase(t, l,
 		testEvent("i1", "dimo.status", eraseS, eraseT.Add(time.Hour)),
 		testEvent("i2", "dimo.status", eraseR, eraseT.Add(time.Hour)),
+		testEvent("i3", "dimo.status", eraseR, eraseT),
 	)
 	require.Zero(t, countParquetFiles(t, dataPath), "tiny bundle must inline")
 
@@ -255,11 +335,18 @@ func TestDeletedInlinedRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, n, "other subject's rows are not counted")
 
-	_, err = l.RewriteTables(ctx, EraseTables)
+	replaced, err := l.RewriteTables(ctx, EraseTables)
 	require.NoError(t, err)
+	require.NotEmpty(t, replaced, "the flush's file must be tracked")
+	assert.Equal(t, 1, subjectRowsInParquet(t, l, eraseS, replaced), "flushed deleted row is in a replaced file")
+
 	m := NewMaintainer(l, MaintConfig{SnapshotKeep: time.Nanosecond, FileCleanupGrace: -time.Second}, zerolog.Nop())
 	require.NoError(t, m.Cycle(ctx))
 	n, err = l.DeletedInlinedRows(ctx, eraseS)
 	require.NoError(t, err)
 	assert.Zero(t, n)
+	released, err := l.FilesReleased(ctx, replaced)
+	require.NoError(t, err)
+	assert.True(t, released)
+	assert.Zero(t, subjectRowsInParquet(t, l, eraseS, allParquet(t, dataPath)), "no parquet file holds the erased row")
 }

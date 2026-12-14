@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/DIMO-Network/cloudevent"
 	"github.com/DIMO-Network/din/internal/admit"
@@ -45,6 +46,25 @@ type AttestationParser interface {
 
 // Admitter checks events sent by a source (a relay whose certificate names
 // its DID) and stamps them; implemented by admit.Admitter.
+// AdmitTimeout bounds a source's admission (signature checks against the
+// directory, the org host's grant check) on the connection path. The
+// connection server's WriteTimeout budgets it on top of the publish-ack wait,
+// so a slow directory or org host still gets its 503 + Retry-After written
+// instead of a reset socket.
+const AdmitTimeout = 10 * time.Second
+
+// admit runs the Admitter under AdmitTimeout. A deadline the admitter did not
+// already classify is reported as admit.ErrUnavailable: a retryable 503.
+func (h *Handlers) admit(ctx context.Context, source string, body []byte) ([]cloudevent.RawEvent, error) {
+	ctx, cancel := context.WithTimeout(ctx, AdmitTimeout)
+	defer cancel()
+	events, err := h.Admitter.Admit(ctx, source, body)
+	if err != nil && !errors.Is(err, admit.ErrUnavailable) && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) {
+		err = fmt.Errorf("%w: %w", admit.ErrUnavailable, err)
+	}
+	return events, err
+}
+
 type Admitter interface {
 	Admit(ctx context.Context, source string, body []byte) ([]cloudevent.RawEvent, error)
 }
@@ -89,7 +109,7 @@ func (h *Handlers) Connection() http.Handler {
 				http.Error(w, "this node takes no events from sources", http.StatusForbidden)
 				return
 			}
-			events, err = h.Admitter.Admit(r.Context(), source, body)
+			events, err = h.admit(r.Context(), source, body)
 		} else {
 			events, err = h.Converter.Convert(r.Context(), source, body)
 		}

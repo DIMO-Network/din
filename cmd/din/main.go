@@ -427,7 +427,8 @@ func run(log zerolog.Logger) error {
 		// Write budget must exceed the publish-ack budget: the handler blocks up to
 		// publishAckTimeout awaiting the JetStream ack before writing a 503+Retry-After,
 		// which the socket WriteTimeout must not cut short (scale review #5).
-		WriteTimeout: publishAckTimeout + writeTimeoutMargin,
+		// A source's admission (handler.AdmitTimeout) runs before the publish (#5).
+		WriteTimeout: publishAckTimeout + handler.AdmitTimeout + writeTimeoutMargin,
 		Logger:       log,
 	}, postOnly(handlers.Connection()))
 	if err != nil {

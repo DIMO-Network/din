@@ -45,6 +45,32 @@ func TestConnInit_AllPooledConnsAreUTC(t *testing.T) {
 	}
 }
 
+// TestPool_KeepsReleasedConnsIdle proves connections released after a burst
+// stay in the pool. database/sql keeps only 2 idle by default and closes the
+// rest; each pooled conn attaches the catalog (with a Postgres catalog, its own
+// libpq connections), so closing and redialing them costs a catalog
+// connection plus TLS handshake per extra conn per burst.
+func TestPool_KeepsReleasedConnsIdle(t *testing.T) {
+	t.Parallel()
+	l, _ := openTestLake(t)
+	ctx := context.Background()
+	db := l.DB()
+
+	const n = 6
+	conns := make([]*sql.Conn, 0, n)
+	for i := 0; i < n; i++ {
+		c, err := db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		require.NoError(t, c.Close())
+	}
+	st := db.Stats()
+	assert.Zero(t, st.MaxIdleClosed, "released conns were closed instead of kept idle")
+	assert.GreaterOrEqual(t, st.Idle, n)
+}
+
 // openTestLake opens a Lake on a DuckDB-file catalog in a temp dir — no
 // Postgres or S3 needed. Returns the lake and its DATA_PATH.
 func openTestLake(t *testing.T) (*Lake, string) {
